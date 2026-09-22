@@ -13,3 +13,9 @@ wheels/
 provider-status*.json
 
 # Local agent/editor scratch
+
+# Coverage data, written by `pytest --cov`.
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
