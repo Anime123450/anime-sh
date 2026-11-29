@@ -342,3 +342,35 @@ async def test_a_stream_that_never_starts_does_not_end_by_itself():
     evs = await _collect(await h.player().play(_stream(), title="t"))
     assert [e.position_s for e in evs] == [2, 2]
     assert evs[-1].reason == "stop"
+
+
+# -- B-11: the URL is data, never an option ---------------------------------- #
+
+def _vlc_argv(stream: Stream) -> list[str]:
+    return VlcPlayer("vlc.exe", extra_args=["--vout=dummy"])._argv(stream, "T", 0, 1234, "pw")
+
+
+def test_vlc_url_follows_a_double_dash_and_precedes_its_input_options():
+    url = "https://cdn.example/ep.m3u8"
+    argv = _vlc_argv(Stream(url=url, kind=StreamKind.HLS))
+    assert argv.index("--vout=dummy") < argv.index("--")
+    assert argv[argv.index("--") + 1] == url
+    assert argv[-1].startswith(":http-user-agent=")
+
+
+@pytest.mark.parametrize("url", ["--extraintf=rc", "-I", "", "ytdl://x", "file:///c:/x.mp4"])
+async def test_vlc_refuses_urls_that_are_not_http_or_a_real_file(url):
+    spawned = []
+    player = VlcPlayer("vlc.exe", spawn=lambda argv: spawned.append(argv))
+    with pytest.raises(PlayerError, match="refusing|no URL"):
+        await player.play(Stream(url=url, kind=StreamKind.HLS), title="T")
+    assert spawned == []
+
+
+def test_vlc_skips_secondary_inputs_with_unsupported_urls():
+    argv = _vlc_argv(Stream(
+        url="https://cdn.example/ep.m3u8", kind=StreamKind.HLS,
+        audio_url="edl://!x",
+        subtitles=(Subtitle("file:///c:/secret.vtt", "en", default=True),),
+    ))
+    assert not any(a.startswith(("--sub-file=", "--input-slave=")) for a in argv)
