@@ -21,7 +21,6 @@ import asyncio
 import html as html_lib
 import logging
 import re
-from difflib import SequenceMatcher
 
 from ...domain.errors import ProviderError, ProviderUnavailable
 from ...domain.models import (
@@ -31,11 +30,10 @@ from ...domain.models import (
     Episode,
     ProviderRef,
     SourceOption,
-    Status,
     StreamCandidate,
 )
 from ...infra.http import CloudflareChallenge, HttpClient, HttpError
-from .._matching import gather_terms, norm, rank_items, scored_matches, to_float
+from .._matching import gather_terms, rank_items, scored_matches, to_float
 
 log = logging.getLogger(__name__)
 
