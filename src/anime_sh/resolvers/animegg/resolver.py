@@ -13,15 +13,15 @@ mpv/VLC then send on the redirect hop too.
 from __future__ import annotations
 
 import re
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 from ...domain.errors import ResolverError
 from ...domain.models import Quality, Stream, StreamCandidate, StreamKind
 from ...infra.http import HttpClient, HttpError
+from .._hosts import host_in
 from ..quality import quality_from_str
 
 AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:150.0) Gecko/20100101 Firefox/150.0"
-_EMBED_MARK = "animegg.org/embed/"
 
 _SOURCES_RE = re.compile(r"videoSources\s*=\s*\[(.*?)\]\s*;", re.DOTALL)
 _ENTRY_RE = re.compile(
@@ -44,7 +44,7 @@ class AnimeggResolver:
         await self._http.aclose()
 
     def handles(self, candidate: StreamCandidate) -> bool:
-        return _EMBED_MARK in candidate.url
+        return host_in(candidate.url, "animegg.org") and urlsplit(candidate.url).path.startswith("/embed/")
 
     async def resolve(self, candidate: StreamCandidate) -> list[Stream]:
         referer = next(
