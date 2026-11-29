@@ -45,7 +45,21 @@ def test_ffmpeg_command_hls():
     assert cmd[cmd.index("-referer") + 1] == "https://host/"
     assert "-user_agent" in cmd
     assert "-extension_picky" in cmd  # allow extensionless HLS segments
+    # B-05: network resilience flags
+    assert "-rw_timeout" in cmd
+    assert cmd[cmd.index("-rw_timeout") + 1] == "30000000"
+    assert "-reconnect" in cmd
+    assert "-reconnect_streamed" in cmd
+    assert "-reconnect_on_network_error" in cmd
+    assert cmd[cmd.index("-reconnect_delay_max") + 1] == "5"
     assert cmd[-1].endswith("ep.mp4")
+
+
+def test_ffmpeg_reconnect_flags_on_mp4_too():
+    """Reconnect flags apply to all stream kinds, not just HLS."""
+    cmd = build_ffmpeg_command("ffmpeg", _stream(StreamKind.MP4), Path("/out/ep.mp4"))
+    assert "-reconnect" in cmd
+    assert "-reconnect_delay_max" in cmd
 
 
 def test_ffmpeg_command_mp4_no_adts():
