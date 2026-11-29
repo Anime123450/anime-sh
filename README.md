@@ -411,8 +411,13 @@ token belongs to you:
 3. Link it:
 
 ```bash
-anime auth login --client-id <YOUR_ID> --secret <YOUR_SECRET>
+anime auth login
 ```
+
+It asks for the client id, then the secret (typed hidden, so it stays out of
+your shell history). To script it, pass both: `anime auth login --client-id 12345
+--secret YOUR_SECRET`. Use your real values with no angle brackets; PowerShell
+rejects a bare `<`.
 
 The token is written to your own config directory with `0600` permissions, goes
 nowhere but AniList, and `anime auth logout` deletes it. Nothing about your
@@ -456,7 +461,7 @@ anime favorite list
 anime unmark "Frieren"         # clear local progress for a show
 
 # 🔗  AniList
-anime auth login --client-id <ID> --secret <SECRET>
+anime auth login               # asks for client id + secret
 anime auth logout
 anime list --status watching
 anime rate "Frieren" 9
