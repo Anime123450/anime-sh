@@ -1,6 +1,7 @@
 """Shared async HTTP client used by metadata sources, providers, and resolvers."""
 
 from .client import CloudflareChallenge, HttpClient, HttpError, RateLimited
+from .playlist import HttpPlaylistFetcher
 from .probe import HttpStreamProbe
 
 __all__ = [
@@ -9,4 +10,5 @@ __all__ = [
     "RateLimited",
     "CloudflareChallenge",
     "HttpStreamProbe",
+    "HttpPlaylistFetcher",
 ]

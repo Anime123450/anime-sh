@@ -139,6 +139,12 @@ class Container:
         return HttpStreamProbe()
 
     @cached_property
+    def playlist_fetcher(self):
+        from ..infra.http import HttpPlaylistFetcher
+
+        return HttpPlaylistFetcher()
+
+    @cached_property
     def skip_source(self):
         from ..infra.skiptimes import AniSkipSource
 
@@ -205,6 +211,7 @@ class Container:
             auto_next=self.config.playback.auto_next,
             stream_proxy=self.stream_proxy,
             probe=self.stream_probe,
+            playlists=self.playlist_fetcher,
             skip_source=self.skip_source,
             downloads=self.download_store,
             prefer_local=self.config.playback.prefer_downloads,
@@ -299,7 +306,7 @@ class Container:
 
         if (proxy := built.get("stream_proxy")) is not None:
             proxy.stop()
-        for name in ("stream_probe", "skip_source", "metadata", "tracker"):
+        for name in ("stream_probe", "playlist_fetcher", "skip_source", "metadata", "tracker"):
             component = built.get(name)
             if component is not None:
                 await component.aclose()
