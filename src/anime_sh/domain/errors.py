@@ -107,8 +107,9 @@ class NoStreamsFound(AnimeShError):
 
     def summary(self, limit: int = 4) -> str:
         """Short one-line "what was tried", or "" when nothing was."""
-        shown = [a.label() for a in self.attempts if a.outcome != "duplicate"][:limit]
-        more = len(self.attempts) - len(shown)
+        real = [a.label() for a in self.attempts if a.outcome != "duplicate"]
+        shown = real[:limit]
+        more = len(real) - len(shown)
         if not shown:
             return ""
         return "; ".join(shown) + (f"; +{more} more" if more > 0 else "")

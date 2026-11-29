@@ -18,9 +18,9 @@ from anime_sh.domain.errors import AnimeShError
 @pytest.mark.parametrize(
     ("raw", "want"),
     [
-        ("51751", "51751"),
-        ("<51751>", "51751"),
-        ("  < 51751 >  ", "51751"),
+        ("12345", "12345"),
+        ("<12345>", "12345"),
+        ("  < 12345 >  ", "12345"),
         ("abc<def>", "abc<def>"),  # only a full wrapper is stripped
         ("<>", "<>"),
         ("", None),
@@ -49,10 +49,10 @@ def _stub(monkeypatch, *, tty: bool):
 def test_login_without_flags_asks_for_id_and_hidden_secret(monkeypatch):
     seen = _stub(monkeypatch, tty=True)
     result = CliRunner().invoke(
-        app, ["auth", "login", "--no-browser"], input="<51751>\ns3cret\nTHECODE\n"
+        app, ["auth", "login", "--no-browser"], input="<12345>\ns3cret\nTHECODE\n"
     )
     assert result.exit_code == 1, result.output  # our stub stops it
-    assert seen == {"client_id": "51751", "secret": "s3cret", "code": "THECODE"}
+    assert seen == {"client_id": "12345", "secret": "s3cret", "code": "THECODE"}
     assert "s3cret" not in result.output  # the secret prompt is hidden
 
 
