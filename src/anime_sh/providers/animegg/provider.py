@@ -19,9 +19,9 @@ time, not cached with the episode listing.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
-from difflib import SequenceMatcher
 from html import unescape
 from urllib.parse import urljoin
 
@@ -78,27 +78,26 @@ class AnimeggProvider:
         return sources[0].ref() if sources else None
 
     async def find_sources(self, anime: Anime, audio: Audio) -> list[SourceOption]:
-        found: dict[str, dict] = {}
-        scored: list[dict] = []
-        for query in m.search_terms(anime):
-            html = await self._get("/search", {"q": query})
-            for item in parse_search(html):
-                found.setdefault(item["slug"], item)
-            scored = _score(anime, list(found.values()))
-            if scored:
-                break
+
+        async def fetch(query: str) -> list[dict]:
+            return parse_search(await self._get("/search", {"q": query}))
+
+        scored = await m.gather_terms(anime, fetch, key="slug", score=_score)
         ranked = m.rank_items(anime, scored)
 
         if audio is Audio.DUB:
             # Search cards say nothing about dubs, so confirm on the series page.
             # Only a few dubs exist; declining here lets the fan-out fall
             # through to a dub-capable provider rather than serve sub as dub.
-            checked: list[dict] = []
-            for item in ranked[:_DUB_CHECK_LIMIT]:
-                page = await self._get(f"/series/{item['slug']}")
-                if any(e["dub"] for e in parse_episodes(page, item["slug"])):
-                    checked.append(item)
-            ranked = checked
+            # The pages are independent, so fetch them together.
+            head = ranked[:_DUB_CHECK_LIMIT]
+            pages = await asyncio.gather(
+                *(self._get(f"/series/{item['slug']}") for item in head)
+            )
+            ranked = [
+                item for item, page in zip(head, pages, strict=True)
+                if any(e["dub"] for e in parse_episodes(page, item["slug"]))
+            ]
 
         return [
             SourceOption(
@@ -130,6 +129,13 @@ class AnimeggProvider:
         path = f"/{ref.anime_key}-episode-{episode.episode_key}"
         html = await self._get(path)
         version = "dubbed" if ref.audio is Audio.DUB else "subbed"
+        urls = parse_embeds(html, version)
+        if not urls:
+            # Some episode pages (Kaiju No. 8 ep 3) carry no mirror tab for the
+            # wanted audio. One page fetch is all there is to try, so answer
+            # now and say why instead of leaving the caller to wonder.
+            log.info("animegg: %s has no %s mirror pane", path, version)
+            return []
         return [
             StreamCandidate(
                 host="animegg",
@@ -138,7 +144,7 @@ class AnimeggProvider:
                 # The embed page expects to be opened from the episode page.
                 headers={"Referer": f"{BASE}{path}"},
             )
-            for url in parse_embeds(html, version)
+            for url in urls
         ]
 
 
@@ -217,23 +223,4 @@ def parse_embeds(html: str, version: str) -> list[str]:
 def _score(anime: Anime, items: list[dict]) -> list[dict]:
     """Fuzzy-match each card (title + alt titles) against every AniList title;
     keep those over the shared threshold, tagged with ``_score``."""
-    targets = [
-        m.norm(t)
-        for t in (anime.title.romaji, anime.title.english, *anime.title.synonyms)
-        if t
-    ]
-    out: list[dict] = []
-    for item in items:
-        sim = max(
-            (
-                SequenceMatcher(None, m.norm(n), t).ratio()
-                for n in (item["title"], *item.get("alts", ())) if n
-                for t in targets
-            ),
-            default=0.0,
-        )
-        if sim >= m.MATCH_THRESHOLD:
-            item = dict(item)
-            item["_score"] = round(sim, 3)
-            out.append(item)
-    return out
+    return m.scored_matches(anime, items)
