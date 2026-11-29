@@ -44,7 +44,15 @@ from ..domain.models import (
     StreamKind,
     WatchProgress,
 )
-from ..domain.ports import DownloadStore, Library, Player, Resolver, Tracker
+from ..domain.hls import split_master
+from ..domain.ports import (
+    DownloadStore,
+    Library,
+    Player,
+    PlaylistFetcher,
+    Resolver,
+    Tracker,
+)
 from ..domain.ranking import pick_stream
 from .providers import ProviderManager
 
@@ -62,6 +70,9 @@ _RESOLVE_TIMEOUT_S = 10.0
 # How many of a provider's candidate hosts to resolve at once. Racing them means
 # one slow/dead embed no longer blocks the hosts behind it in line.
 _RESOLVE_CONCURRENCY = 4
+# How long to spend reading an HLS master before giving up on narrowing it and
+# handing the player the master as-is (slow to start, but it plays).
+_MASTER_FETCH_TIMEOUT_S = 6.0
 # Recorded as the "provider" for an episode played off the disk, so history and
 # `anime stats` can tell the two apart rather than crediting whichever provider
 # happened to fetch it originally.
@@ -128,8 +139,12 @@ class PlaybackService:
         prefer_local: bool = True,
         tracker: "Tracker | None" = None,
         on_event: "Callable[[str], None] | None" = None,
+        playlists: "PlaylistFetcher | None" = None,
     ) -> None:
         self._providers = providers
+        # Optional: reads an HLS master so a multi-audio one can be narrowed to
+        # one variant + one audio track before the player sees it.
+        self._playlists = playlists
         self._downloads = downloads
         # An episode already on this disk beats anything on the internet. Off
         # only when the caller explicitly asked to stream (`anime play --stream`)
@@ -466,6 +481,48 @@ class PlaybackService:
             log.debug("stream probe errored, assuming live: %s", e)
             return True
 
+    async def _single_variant(self, stream: Stream, audio: Audio) -> Stream:
+        """Hand the player one video variant plus one audio track instead of a
+        master playlist that carries separate audio renditions.
+
+        Given such a master, mpv (through ffmpeg) opens and probes every
+        variant and every audio rendition before the first frame. On megaplay
+        (anikoto, hianime) that measured 13-46 s against the 25 s
+        did-it-start window, so a stream that plays fine was killed and the walk
+        ended in "no source worked". One variant plus its audio started in
+        3.3 s. The zoko resolver already did this for its own masters; this
+        does it for every other host, after the proxy rewrite, so obfuscated
+        and XOR-encoded playlists are read already decoded.
+
+        Best-effort: any failure, or a master with audio muxed into the
+        variants (which mpv opens quickly), returns the stream unchanged.
+        """
+        if (
+            self._playlists is None
+            or stream.kind is not StreamKind.HLS
+            or stream.audio_url
+        ):
+            return stream
+        try:
+            async with asyncio.timeout(_MASTER_FETCH_TIMEOUT_S):
+                text = await self._playlists.text(stream.url, dict(stream.headers))
+        except Exception as e:  # never block playback on this
+            log.debug("master fetch failed, playing it as-is: %s", e)
+            return stream
+        # Original-language audio for sub, English for dub. split_master falls
+        # back to the playlist's DEFAULT rendition when the language is absent.
+        prefer = "en" if audio is Audio.DUB else "ja"
+        variants = split_master(text, stream.url, prefer_lang=prefer)
+        if not variants:
+            return stream
+        options = [
+            replace(stream, url=v.url, quality=v.quality, audio_url=v.audio_url)
+            for v in variants
+        ]
+        chosen = pick_stream(options, self._quality) or stream
+        log.debug("narrowed master to %s + separate audio", chosen.quality)
+        return chosen
+
     async def _augment_skips(
         self, stream: Stream, anime: Anime, episode_number: float
     ) -> Stream:
@@ -551,6 +608,7 @@ class PlaybackService:
             play_stream = (
                 self._stream_proxy.rewrite(stream) if self._stream_proxy else stream
             )
+            play_stream = await self._single_variant(play_stream, audio)
             play_stream = await self._augment_skips(play_stream, anime, episode_number)
             play_stream = replace(
                 play_stream,
