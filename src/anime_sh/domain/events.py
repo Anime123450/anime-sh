@@ -13,6 +13,8 @@ Messages are plain text, never markup: renderers must not interpret them.
 
 from __future__ import annotations
 
+from typing import Self
+
 #: status          resolving / "trying <host>..." progress
 #: attempt_failed  a stream or provider was given up on; the walk continues
 #: started         first frame confirmed for an episode
@@ -38,7 +40,7 @@ class PlaybackEvent(str):
 
     def __new__(
         cls, message: str, kind: str = "status", episode: float | None = None
-    ) -> PlaybackEvent:
+    ) -> Self:
         if kind not in EVENT_KINDS:
             raise ValueError(f"unknown playback event kind {kind!r}")
         obj = super().__new__(cls, message)
