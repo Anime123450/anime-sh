@@ -751,8 +751,9 @@ def auth_login(
 
     One-time setup: create an API client at
     https://anilist.co/settings/developer (any name; set "Redirect URL" to
-    https://anilist.co/api/v2/oauth/pin). Then run this with --client-id (and
-    --secret to paste a short code instead of a raw token).
+    https://anilist.co/api/v2/oauth/pin). Then just run `anime auth login`:
+    it asks for the client id and secret (the secret is typed hidden, so it
+    stays out of your shell history). --client-id / --secret skip the questions.
     """
     _run(_auth_login(client_id, secret, token, no_browser))
 
@@ -1564,6 +1565,29 @@ async def _play(query, episode, dub, quality, resolve_only, stream=False) -> Non
         await c.aclose()
 
 
+def _stdin_is_interactive() -> bool:
+    """A person at a keyboard, so it is fine to ask for a missing value."""
+    try:
+        return sys.stdin.isatty()
+    except (AttributeError, ValueError):  # detached / closed stdin
+        return False
+
+
+def _unbracket(value: str | None) -> str | None:
+    """Strip whitespace and a pasted ``<...>`` wrapper from a credential.
+
+    The help used to show ``--client-id <ID>``; people (reasonably) typed the
+    brackets. PowerShell rejects ``<`` outright, but a quoted ``"<123>"`` or a
+    prompt answer would reach us intact, so accept it.
+    """
+    if value is None:
+        return None
+    value = value.strip()
+    if len(value) > 2 and value[0] == "<" and value[-1] == ">":
+        value = value[1:-1].strip()
+    return value or None
+
+
 async def _auth_login(
     client_id: str | None, secret: str | None, token: str | None, no_browser: bool
 ) -> None:
@@ -1578,6 +1602,8 @@ async def _auth_login(
     )
     from ..infra.tracker.tokens import load_client_id
 
+    interactive = _stdin_is_interactive()
+    client_id, secret = _unbracket(client_id), _unbracket(secret)
     if not token:
         client_id = client_id or load_client_id()
         if not client_id:
@@ -1585,10 +1611,23 @@ async def _auth_login(
                 "[yellow]One-time setup:[/] create an API client at "
                 "https://anilist.co/settings/developer\n"
                 "  • Name: anything (e.g. anime-sh)\n"
-                "  • Redirect URL: https://anilist.co/api/v2/oauth/pin\n"
-                "Then re-run: [bold]anime auth login --client-id <ID> --secret <SECRET>[/]"
+                "  • Redirect URL: https://anilist.co/api/v2/oauth/pin"
             )
-            raise typer.Exit(code=1)
+            if not interactive:
+                err.print(
+                    "Then re-run: [bold]anime auth login --client-id 12345 "
+                    "--secret YOUR_SECRET[/] (your own values, no brackets)"
+                )
+                raise typer.Exit(code=1)
+            client_id = _unbracket(typer.prompt("Client ID (the number AniList shows)"))
+            if not client_id:
+                raise typer.Exit(code=1)
+        if not secret and interactive:
+            # Hidden, and optional: empty falls back to pasting a raw token.
+            secret = _unbracket(typer.prompt(
+                "Client secret (typed hidden; Enter to skip)",
+                default="", hide_input=True, show_default=False,
+            ))
 
         if secret:
             # Auth-code + PIN flow: the page shows a code; exchange it for a token.
