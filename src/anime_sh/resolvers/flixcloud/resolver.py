@@ -13,7 +13,8 @@ import asyncio
 
 from ...domain.errors import ResolverError
 from ...domain.models import Quality, Stream, StreamCandidate, StreamKind, Subtitle
-from .._syncfetch import urllib_fetch
+from .._hosts import host_brand
+from .._syncfetch import fetch_budget, urllib_fetch
 from . import crypto
 
 
@@ -28,11 +29,12 @@ class FlixcloudResolver:
         return None
 
     def handles(self, candidate: StreamCandidate) -> bool:
-        return "flixcloud." in candidate.url
+        return host_brand(candidate.url, "flixcloud")
 
     async def resolve(self, candidate: StreamCandidate) -> list[Stream]:
         try:
-            info = await asyncio.to_thread(crypto.resolve, candidate.url, self._fetch)
+            with fetch_budget():  # the worker thread cannot be cancelled: bound it
+                info = await asyncio.to_thread(crypto.resolve, candidate.url, self._fetch)
         except crypto.FlixcloudError as e:
             raise ResolverError(f"flixcloud: {e}") from e
         except Exception as e:  # malformed page/WASM: treat as unresolvable

@@ -31,7 +31,7 @@ import hmac
 import json
 import re
 import time
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urljoin, urlsplit
 
 from ..flixcloud.crypto import (
     _aes_cbc_decrypt,  # cryptography if present, else pure Python
@@ -43,16 +43,46 @@ CDN_TOKEN_SECRET = "MpCdnT0k3n!9f2K#xQ7vL5mR8wN1pY4s"
 CDN_TOKEN_TTL_SEC = 90
 
 _PATHKEY_RE = re.compile(r"/([a-f0-9]{32})/([a-f0-9]{32})/", re.IGNORECASE)
-_SCRIPT_RE = re.compile(r'<script[^>]+src="([^"]+)"', re.IGNORECASE)
+_SCRIPT_RE = re.compile(r'<script[^>]+src=["\']([^"\']+)["\']', re.IGNORECASE)
+
+
+def _const_re(*names: str) -> re.Pattern[str]:
+    """``NAME = "v"`` / ``NAME: 'v'`` / ``const NAME="v"`` / ``obj.NAME = "v"`` —
+    the player is re-minified on every release, so accept any of the spellings
+    a bundler leaves behind, plus camelCase forms of the same names."""
+    return re.compile(
+        r"(?:" + "|".join(names) + r")[\"']?\s*[:=]\s*(?P<q>[\"'])(?P<v>(?:\\.|(?!(?P=q))[^\\])*)(?P=q)",
+        re.IGNORECASE,
+    )
+
+
 _CONST_RES = {
-    "key": re.compile(r'SOURCE_ENC_KEY\s*=\s*"((?:[^"\\]|\\.)*)"'),
-    "iv": re.compile(r'SOURCE_ENC_IV\s*=\s*"((?:[^"\\]|\\.)*)"'),
-    "secret": re.compile(r'CDN_TOKEN_SECRET\s*=\s*"((?:[^"\\]|\\.)*)"'),
+    "key": _const_re("SOURCE_?ENC_?KEY", "sourceEncKey", "SRC_ENC_KEY"),
+    "iv": _const_re("SOURCE_?ENC_?IV", "sourceEncIv", "SRC_ENC_IV"),
+    "secret": _const_re("CDN_?TOKEN_?SECRET", "cdnTokenSecret"),
 }
+# At most this many player scripts are fetched while looking for new constants:
+# each is a round-trip inside the resolve deadline.
+_MAX_SCRIPTS = 6
 
 
 class MegaplayDecryptError(Exception):
     pass
+
+
+class MegaplayKeyRotated(MegaplayDecryptError):
+    """The shipped key/iv no longer decrypt and the new ones could not be found
+    (or do not work either): the site changed its player, so this needs a code
+    update — a different error from a transient network failure."""
+
+
+def _js_string(raw: str, quote: str) -> str:
+    """Unescape a captured JS string literal."""
+    body = raw.replace("\\'", "'") if quote == "'" else raw
+    try:
+        return json.loads('"' + re.sub(r'(?<!\\)"', '\\\\"', body) + '"')
+    except ValueError:
+        return raw
 
 
 def _b64u_decode(s: str) -> bytes:
@@ -101,25 +131,29 @@ def _audio_type(embed_url: str, page: str | None = None) -> str:
 
 
 def _discover_constants(embed_url: str, fetch) -> dict:
-    """Re-extract key/iv/secret from the embed page's scripts (rotation fallback)."""
+    """Re-extract key/iv/secret from the embed page's scripts (rotation fallback).
+
+    Player scripts under ``/lib/`` are tried first, then any other script that
+    is not a known library; relative ``src`` values resolve against the page."""
     status, page = fetch(embed_url, {"Referer": _origin(embed_url) + "/"})
     if status != 200:
         raise MegaplayDecryptError(f"embed page HTTP {status}")
+    srcs = [urljoin(embed_url, s) for s in _SCRIPT_RE.findall(page)]
+    srcs = [s for s in srcs if not re.search(r"jquery|bootstrap|analytics|gtag", s, re.I)]
+    srcs.sort(key=lambda s: "/lib/" not in s)  # stable: /lib/ first, page order kept
     found: dict = {}
-    for src in _SCRIPT_RE.findall(page):
-        if "/lib/" not in src or "jquery" in src:
-            continue
+    for src in srcs[:_MAX_SCRIPTS]:
         st, js = fetch(src, {"Referer": embed_url})
         if st != 200:
             continue
         for name, rx in _CONST_RES.items():
             m = rx.search(js)
             if m and name not in found:
-                found[name] = json.loads('"' + m.group(1) + '"')
+                found[name] = _js_string(m.group("v"), m.group("q"))
         if len(found) == 3:
             break
     if "key" not in found or "iv" not in found:
-        raise MegaplayDecryptError("could not locate SOURCE_ENC_KEY/IV in player JS")
+        raise MegaplayDecryptError("could not locate the encryption key/iv in the player JS")
     return found
 
 
@@ -163,10 +197,15 @@ def decrypt_sources(data: dict, embed_url: str, fetch) -> dict:
     if enc:
         try:
             payload = _aes_decrypt(enc, SOURCE_ENC_KEY, SOURCE_ENC_IV)
-        except (MegaplayDecryptError, ValueError, UnicodeDecodeError):
-            c = _discover_constants(embed_url, fetch)
-            secret = c.get("secret", secret)
-            payload = _aes_decrypt(enc, c["key"], c["iv"])
+        except (MegaplayDecryptError, ValueError, UnicodeDecodeError) as first:
+            try:
+                c = _discover_constants(embed_url, fetch)
+                secret = c.get("secret", secret)
+                payload = _aes_decrypt(enc, c["key"], c["iv"])
+            except (MegaplayDecryptError, ValueError, UnicodeDecodeError) as e:
+                raise MegaplayKeyRotated(
+                    f"stored key failed ({first}); re-discovery failed ({e})"
+                ) from e
         file_url = payload["file"]
     else:
         src = data.get("sources")

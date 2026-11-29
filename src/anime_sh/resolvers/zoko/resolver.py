@@ -37,6 +37,7 @@ from ...domain.models import (
     Subtitle,
 )
 from ...infra.http import HttpClient, HttpError
+from .._hosts import host_in
 from ..hls_master import split_master
 
 log = logging.getLogger(__name__)
@@ -63,7 +64,7 @@ class ZokoResolver:
         await self._http.aclose()
 
     def handles(self, candidate: StreamCandidate) -> bool:
-        return any(h in candidate.url for h in _HOSTS)
+        return host_in(candidate.url, *_HOSTS)
 
     async def resolve(self, candidate: StreamCandidate) -> list[Stream]:
         try:
