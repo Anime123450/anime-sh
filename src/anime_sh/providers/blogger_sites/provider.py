@@ -34,6 +34,7 @@ import html as html_lib
 import logging
 import re
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 from ...domain.errors import ProviderError, ProviderUnavailable
 from ...domain.models import (
@@ -46,7 +47,7 @@ from ...domain.models import (
     StreamCandidate,
 )
 from ...infra.http import CloudflareChallenge, HttpClient, HttpError
-from .._matching import scored_matches, search_terms, to_float
+from .._matching import gather_terms, season_first, to_float
 
 log = logging.getLogger(__name__)
 
@@ -104,18 +105,15 @@ class BloggerSiteProvider:
         # Sub-only site: decline dub rather than serve subs mislabelled as dub.
         if audio is Audio.DUB:
             return []
-        seen: dict[str, dict] = {}
-        for term in search_terms(anime):
-            query = _clean_query(term)
-            if not query:
-                continue
+
+        async def fetch(query: str) -> list[dict]:
             html = await self._get("/", {"s": query})
-            for item in parse_search(html, self.site.series_prefix):
-                seen.setdefault(item["id"], item)
-            if seen:
-                break
-        ranked = sorted(
-            scored_matches(anime, list(seen.values())), key=lambda i: -i["_score"]
+            return parse_search(html, self.site.series_prefix)
+
+        # Every term, not the first that answers: "Kaijuu 8-gou" returns only
+        # the season-2 entry here while "Kaiju No. 8" finds the show.
+        ranked = season_first(
+            anime, await gather_terms(anime, fetch, clean=_clean_query)
         )
         return [
             SourceOption(
@@ -136,7 +134,7 @@ class BloggerSiteProvider:
 
     async def candidates(self, episode: Episode) -> list[StreamCandidate]:
         html = await self._get(f"/{episode.episode_key}/")
-        return [
+        out = [
             StreamCandidate(
                 host="blogger",
                 url=url,
@@ -145,6 +143,25 @@ class BloggerSiteProvider:
             )
             for url in parse_embed_iframes(html)
         ]
+        for url in parse_other_iframes(html):
+            host = _hostname(url)
+            if _resolvable_host(host):
+                out.append(
+                    StreamCandidate(
+                        host=host,
+                        url=url,
+                        audio=episode.provider_ref.audio,
+                        headers={"Referer": f"{self._base}/"},
+                    )
+                )
+            else:
+                # Not silently: this is how "the site only embeds a player we
+                # cannot open" shows up as a reason instead of an empty list.
+                log.info("%s: no resolver for embed host %s (episode %s)",
+                         self.name, host or "?", episode.episode_key)
+        if not out:
+            log.warning("%s: no playable embed on %s", self.name, episode.episode_key)
+        return out
 
 
 class AnimepaheChProvider(BloggerSiteProvider):
@@ -202,12 +219,30 @@ def parse_episodes(html: str) -> list[tuple[float, str]]:
     region = region[:end] if end >= 0 else region
     out: dict[float, str] = {}
     for href, num in _ITEM_RE.findall(region):
-        n = to_float(num)
         key = href.split("://", 1)[-1].split("/", 1)[-1].strip("/")
+        # The URL slug is the truth: animepahe.ch's ``epl-num`` badge is wrong
+        # for some rows (the ``dandadan-episode-2`` link carries badge "1"),
+        # which made episode 1 play the episode-2 page and dropped a real one.
+        n = _slug_number(key)
+        if n is None:
+            n = to_float(num)
         if n is None or not key:
             continue
-        out.setdefault(n, key)
+        if n in out:
+            log.warning("duplicate episode %g: keeping %s, ignoring %s", n, out[n], key)
+            continue
+        out[n] = key
     return sorted(out.items())
+
+
+_SLUG_EP_RE = re.compile(r"-episode-(\d+(?:[.-]\d+)?)(?=-|/|$)")
+
+
+def _slug_number(key: str) -> float | None:
+    """``…-episode-12-5-english-subbed`` → 12.5; the LAST ``-episode-N`` wins
+    so a show title that itself contains the word cannot shadow it."""
+    found = _SLUG_EP_RE.findall(key)
+    return to_float(found[-1].replace("-", ".")) if found else None
 
 
 def _is_blogger_embed(src: str) -> bool:
@@ -230,14 +265,52 @@ def _mirror_iframes(html: str) -> list[str]:
     return out
 
 
+def _hostname(url: str) -> str:
+    try:
+        return (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+# Hosts some existing resolver opens (see anime_sh/resolvers). Kept as plain
+# hostname fragments so this provider does not import resolver code;
+# tests/unit/test_blogger_embeds.py asserts every sample here is claimed by a
+# real resolver, so the two cannot drift apart unnoticed.
+_RESOLVABLE_HOST_FRAGMENTS = (
+    "mp4upload.", "streamwish", "embedwish", "filemoon", "megaplay.",
+    "vidtube.", "vidwish.", "flixcloud.",
+)
+
+
+def _resolvable_host(host: str) -> bool:
+    return any(f in host for f in _RESOLVABLE_HOST_FRAGMENTS)
+
+
+def parse_other_iframes(html: str) -> list[str]:
+    """Embed iframes that are NOT Blogger — same sources as
+    :func:`parse_embed_iframes`, deduped, in order. Callers decide which of
+    these a resolver can open; the rest are only worth logging."""
+    start = html.find("player-embed")
+    srcs = _IFRAME_RE.findall(html[start:] if start >= 0 else html)
+    srcs += _mirror_iframes(html)
+    urls: list[str] = []
+    for src in srcs:
+        src = html_lib.unescape(src)
+        if src.startswith("//"):
+            src = "https:" + src
+        if src.startswith("http") and not _is_blogger_embed(src) and src not in urls:
+            urls.append(src)
+    return urls
+
+
 def parse_embed_iframes(html: str) -> list[str]:
     """Blogger-backed iframe URLs on an episode page, deduped, in order: either
     a raw ``blogger.com/video.g`` embed (animepahe.ch) or the site's
     ``/player/?source=blogger&url=…`` JW Player wrapper (zorotv.ba).
 
     The default player (``div.player-embed``) comes first, then any mirror
-    servers from the server dropdown. Other hosts (megaplay, megavid …) are not
-    ours to resolve and are skipped.
+    servers from the server dropdown. Other hosts are returned by
+    :func:`parse_other_iframes`.
     """
     start = html.find("player-embed")
     srcs = _IFRAME_RE.findall(html[start:] if start >= 0 else html)
