@@ -18,17 +18,23 @@ calls first, ``<player url>/source``::
 (not released yet). No cipher, no token to mint; the answer is plain HLS, so
 this resolver is a fetch, a JSON read and a Referer.
 
-The HLS host (``s-NN.megavid.*``) is a separate CDN. When it is down the
-resolver still succeeds — it cannot know — and the playback probe is what
-rejects the stream, so the fan-out moves on instead of hanging on mpv.
+The HLS host (``s-NN.megavid.*``) is a separate CDN and has been seen NXDOMAIN
+while the player page and ``/source`` still answered. The shared playback probe
+treats network errors as "ambiguous, let the player try", so a dead name would
+reach mpv and hang there. The resolver therefore looks the host up itself and
+raises :class:`ResolverError` when it does not resolve, letting the fallback
+walk move to the next provider within milliseconds.
 """
 
 from __future__ import annotations
 
+import asyncio
 import html
 import json
 import logging
 import re
+import socket
+from collections.abc import Awaitable, Callable
 from urllib.parse import urlsplit
 
 from ...domain.errors import ResolverError
@@ -115,12 +121,31 @@ def _skips(chapters) -> SkipTimes | None:
     return SkipTimes(op=ranges.get("op"), ed=ranges.get("ed")) if ranges else None
 
 
+async def _host_resolves(host: str) -> bool:
+    """True when ``host`` has a DNS record (or the lookup is merely slow)."""
+    try:
+        await asyncio.wait_for(
+            asyncio.get_running_loop().getaddrinfo(host, 443, type=socket.SOCK_STREAM),
+            timeout=4.0,
+        )
+    except socket.gaierror:
+        return False
+    except (TimeoutError, OSError):
+        return True  # ambiguous — leave it to the player
+    return True
+
+
 class MegavidResolver:
     name = "megavid"
     api_version = 1
 
-    def __init__(self, http: HttpClient | None = None) -> None:
+    def __init__(
+        self,
+        http: HttpClient | None = None,
+        host_resolves: Callable[[str], Awaitable[bool]] = _host_resolves,
+    ) -> None:
         self._http = http or HttpClient(headers={"User-Agent": AGENT})
+        self._host_resolves = host_resolves
 
     async def aclose(self) -> None:
         await self._http.aclose()
@@ -143,6 +168,9 @@ class MegavidResolver:
             raise ResolverError(f"megavid source fetch failed: {e}") from e
         data = parse_source(payload)
         src = data["source"]
+        cdn = hostname(src)
+        if cdn and not await self._host_resolves(cdn):
+            raise ResolverError(f"megavid: HLS host {cdn} does not resolve (CDN down)")
         return [
             Stream(
                 url=src,

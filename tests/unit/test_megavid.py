@@ -38,6 +38,18 @@ BLOGGER_WRAPPER = WRAPPER.replace("source=embed", "source=blogger")
 PLAYER = "https://megavid.buzz/mal/52991/1/sub"
 
 
+async def _up(host):
+    return True
+
+
+async def _down(host):
+    return False
+
+
+def resolver(http, host_resolves=_up):
+    return MegavidResolver(http=http, host_resolves=host_resolves)
+
+
 class _Http:
     """Serves the wrapper page and the /source endpoint; records the calls."""
 
@@ -61,7 +73,7 @@ def cand(url, headers=None):
 # -- handles ------------------------------------------------------------------- #
 @pytest.mark.parametrize("url", [PLAYER, WRAPPER, "https://zorotv.ba/player/?source=embed&url=x"])
 def test_handles_player_and_embed_wrapper(url):
-    assert MegavidResolver(http=_Http()).handles(cand(url))
+    assert resolver(_Http()).handles(cand(url))
 
 
 @pytest.mark.parametrize(
@@ -74,7 +86,7 @@ def test_handles_player_and_embed_wrapper(url):
     ],
 )
 def test_does_not_claim_other_urls(url):
-    assert not MegavidResolver(http=_Http()).handles(cand(url))
+    assert not resolver(_Http()).handles(cand(url))
 
 
 # -- parsing ------------------------------------------------------------------- #
@@ -109,7 +121,7 @@ def test_parse_source_failures_say_why(payload, text):
 # -- resolve ------------------------------------------------------------------- #
 async def test_resolves_through_the_wrapper():
     http = _Http()
-    [stream] = await MegavidResolver(http=http).resolve(cand(WRAPPER))
+    [stream] = await resolver(http).resolve(cand(WRAPPER))
     assert stream.kind is StreamKind.HLS  # master.txt: no .m3u8, the JSON says hls
     assert stream.url.startswith("https://s-90.megavid.se/uwu/")
     assert stream.headers["Referer"] == "https://megavid.buzz/"
@@ -119,12 +131,12 @@ async def test_resolves_through_the_wrapper():
 
 async def test_resolves_a_player_url_directly_without_fetching_the_wrapper():
     http = _Http()
-    await MegavidResolver(http=http).resolve(cand(PLAYER + "/"))
+    await resolver(http).resolve(cand(PLAYER + "/"))
     assert [u for u, _ in http.calls] == [PLAYER + "/source"]
 
 
 async def test_carries_subtitles_and_intro_outro():
-    [stream] = await MegavidResolver(http=_Http()).resolve(cand(PLAYER))
+    [stream] = await resolver(_Http()).resolve(cand(PLAYER))
     assert [s.label for s in stream.subtitles] == ["Arabic", "English", "French"]
     assert [s.default for s in stream.subtitles] == [False, True, False]
     assert (stream.skip_times.op.start_s, stream.skip_times.op.end_s) == (0, 89)
@@ -133,19 +145,19 @@ async def test_carries_subtitles_and_intro_outro():
 
 async def test_missing_episode_is_a_resolver_error():
     with pytest.raises(ResolverError, match="couldn\'t find"):
-        await MegavidResolver(http=_Http(source=MISSING_JSON)).resolve(cand(PLAYER))
+        await resolver(_Http(source=MISSING_JSON)).resolve(cand(PLAYER))
 
 
 async def test_wrapper_without_a_megavid_player_is_a_resolver_error():
     http = _Http(wrapper="<html><iframe src=\"https://other.example/x\"></iframe></html>")
     with pytest.raises(ResolverError, match="no megavid player"):
-        await MegavidResolver(http=http).resolve(cand(WRAPPER))
+        await resolver(http).resolve(cand(WRAPPER))
 
 
 @pytest.mark.parametrize("target", [WRAPPER, PLAYER])
 async def test_http_failure_is_a_resolver_error(target):
     with pytest.raises(ResolverError, match="fetch failed"):
-        await MegavidResolver(http=_Http(fail="HTTP 503")).resolve(cand(target))
+        await resolver(_Http(fail="HTTP 503")).resolve(cand(target))
 
 
 # -- the provider hands the wrapper over --------------------------------------- #
@@ -175,7 +187,7 @@ async def test_zorotv_embed_wrapper_becomes_a_megavid_candidate():
     prov = ZorotvProvider(http=_Pages(EP_PAGE))
     cands = await prov.candidates(_ep())
     assert [(c.host, c.url) for c in cands] == [("megavid", WRAPPER)]
-    assert MegavidResolver(http=_Http()).handles(cands[0])
+    assert resolver(_Http()).handles(cands[0])
     assert not BloggerHandles(cands[0])
 
 
@@ -183,3 +195,14 @@ def BloggerHandles(c):
     from anime_sh.resolvers.blogger import BloggerResolver
 
     return BloggerResolver(http=_Http()).handles(c)
+
+
+async def test_dead_hls_host_is_a_resolver_error():
+    with pytest.raises(ResolverError, match=r"s-90\.megavid\.se does not resolve"):
+        await resolver(_Http(), _down).resolve(cand(PLAYER))
+
+
+async def test_real_dns_lookup_flags_an_nxdomain_name():
+    from anime_sh.resolvers.megavid.resolver import _host_resolves
+
+    assert await _host_resolves("nonexistent-host.invalid") is False
