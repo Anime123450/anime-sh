@@ -24,6 +24,7 @@ import html as html_lib
 import json
 import logging
 import re
+from dataclasses import replace
 
 from ...domain.errors import ProviderError, ProviderUnavailable
 from ...domain.models import (
@@ -36,6 +37,7 @@ from ...domain.models import (
     StreamCandidate,
     Subtitle,
 )
+from ...domain.subtitles import is_forced
 from ...infra.http import CloudflareChallenge, HttpClient, HttpError
 from .._matching import gather_terms, scored_matches, season_first
 
@@ -224,7 +226,8 @@ def parse_subtitles(html: str) -> tuple[Subtitle, ...]:
     for t in (player or {}).get("subtitles") or [] if isinstance(player, dict) else []:
         if isinstance(t, dict) and t.get("file"):
             all_subs.append(Subtitle(url=str(t["file"]), lang=str(t.get("language") or "und"),
-                                     label=t.get("title"), default=bool(t.get("default"))))
+                                     label=t.get("title"), default=bool(t.get("default")),
+                                     forced=str(t.get("forced") or "").lower() in ("yes", "true", "1")))
     for tag in ([] if all_subs else _TRACK_TAG_RE.findall(html)):
         if 'kind="subtitles"' not in tag:
             continue
@@ -244,8 +247,9 @@ def parse_subtitles(html: str) -> tuple[Subtitle, ...]:
         [s for s in all_subs if s.default] or all_subs[:1]
     )
     if subs and not any(s.default for s in subs):
-        first = subs[0]
-        subs[0] = Subtitle(first.url, first.lang, first.label, default=True)
+        # Flag a dialogue track, not "English - Forced" (signs and songs only).
+        i = next((k for k, s in enumerate(subs) if not is_forced(s)), 0)
+        subs[i] = replace(subs[i], default=True)
     return tuple(subs)
 
 

@@ -161,3 +161,84 @@ async def test_episodes_fall_back_to_episode_page_listing():
     ref = ProviderRef(provider="anizone", anime_key="mdkytdqp")
     eps = await prov.episodes(ref, AnimeId(anilist=1))
     assert [e.number for e in eps] == [1.0, 2.0, 3.0]
+
+
+def _player_html(tracks: list[dict]) -> str:
+    """vidstackPlayer markup the way the site escapes it (quotes as \\u0022)."""
+    import json
+
+    payload = {"src": "https://suzaku.xin-cdn.xyz/x/master.m3u8", "subtitles": tracks}
+    raw = json.dumps(payload).replace('"', "\\u0022")
+    return f"<div x-data=\"vidstackPlayer(JSON.parse('{raw}'))\"></div>"
+
+
+def test_forced_english_track_is_flagged_and_not_made_default():
+    """Live Overgeared e1 (2026-11-30): "English - Forced" (signs only) comes
+    first; the player must still land on the full "English" track."""
+    from anime_sh.domain.subtitles import prioritize_subtitles
+
+    base = "https://suzaku.xin-cdn.xyz/x/subtitles/"
+    html = _player_html(
+        [
+            {
+                "title": "English - Forced",
+                "format": "ass",
+                "language": "en",
+                "default": False,
+                "forced": "yes",
+                "file": base + "0_en.ass",
+            },
+            {
+                "title": "English",
+                "format": "ass",
+                "language": "en",
+                "default": True,
+                "forced": "no",
+                "file": base + "1_en.ass",
+            },
+            {
+                "title": "English - SDH",
+                "format": "srt",
+                "language": "en",
+                "default": False,
+                "forced": "no",
+                "file": base + "2_en.srt",
+            },
+            {
+                "title": "German",
+                "format": "ass",
+                "language": "de",
+                "default": False,
+                "forced": "no",
+                "file": base + "6_de.ass",
+            },
+        ]
+    )
+    subs = parse_subtitles(html)
+    assert [s.forced for s in subs] == [True, False, False]
+    assert prioritize_subtitles(subs, "en")[0].url == base + "1_en.ass"
+
+
+def test_no_site_default_flags_a_dialogue_track_not_the_forced_one():
+    base = "https://suzaku.xin-cdn.xyz/x/subtitles/"
+    subs = parse_subtitles(
+        _player_html(
+            [
+                {
+                    "title": "English - Forced",
+                    "language": "en",
+                    "default": False,
+                    "forced": "yes",
+                    "file": base + "0_en.ass",
+                },
+                {
+                    "title": "English",
+                    "language": "en",
+                    "default": False,
+                    "forced": "no",
+                    "file": base + "1_en.ass",
+                },
+            ]
+        )
+    )
+    assert [s.default for s in subs] == [False, True]
