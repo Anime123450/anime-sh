@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import random as rng
 import sys
 from datetime import date, datetime, timedelta, timezone
@@ -80,6 +81,10 @@ app = typer.Typer(
     help="anime-sh — the terminal-native anime client.",
     no_args_is_help=False,
     add_completion=True,  # `anime --install-completion` for tab-completion
+    # An unexpected crash prints a traceback, and with locals shown that dump
+    # includes every variable in scope -- the AniList access token and client
+    # secret among them -- into a terminal people paste into bug reports.
+    pretty_exceptions_show_locals=False,
 )
 config_app = typer.Typer(help="View and edit configuration.")
 providers_app = typer.Typer(help="Inspect installed provider plugins.")
@@ -145,7 +150,7 @@ _NOT_A_COMMAND = {
     "plugins": "anime providers ls",
     "server": "anime providers ls",
     "servers": "anime providers ls",
-    "watch": "anime play <title>",
+    "watch": 'anime play "Frieren"',
     "help": "anime --help",
     "update": "uv tool upgrade anime-sh",
     "upgrade": "uv tool upgrade anime-sh",
@@ -463,7 +468,7 @@ def providers_ls(as_json: bool = typer.Option(False, "--json")) -> None:
     if not any(r["enabled"] for r in rows):
         err.print(
             "[yellow]Every provider is disabled — nothing can be played.[/]\n"
-            "Re-enable one with [cyan]anime providers enable <name>[/]"
+            "Re-enable one with [cyan]anime providers enable animegg[/]"
         )
 
 
@@ -760,12 +765,16 @@ def sources(
 @auth_app.command("login")
 def auth_login(
     client_id: str = typer.Option(
-        None, "--client-id",
+        None, "--client-id", envvar="ANIME_SH_ANILIST_CLIENT_ID",
         help="Your AniList API client id (from anilist.co/settings/developer).",
     ),
     secret: str = typer.Option(
-        None, "--secret",
-        help="Your AniList API client secret — enables the paste-a-code flow.",
+        None, "--secret", envvar="ANIME_SH_ANILIST_CLIENT_SECRET",
+        help=(
+            "Your AniList API client secret — enables the paste-a-code flow. "
+            "Prefer the ANIME_SH_ANILIST_CLIENT_SECRET environment variable: "
+            "a flag value lands in your shell history."
+        ),
     ),
     token: str = typer.Option(
         None, "--token", help="Paste an access token directly (skips the browser)."
@@ -1661,7 +1670,9 @@ async def _auth_login(
             if not no_browser:
                 with contextlib.suppress(Exception):
                     webbrowser.open(url)
-            code = typer.prompt("Paste the code from the page")
+            # Hidden: the code is a one-shot credential, and a pasted line stays
+            # in the scrollback (and any screen recording) otherwise.
+            code = typer.prompt("Paste the code from the page", hide_input=True)
             try:
                 token = await exchange_code(client_id, secret, code)
             except AnimeShError as e:
@@ -1674,7 +1685,10 @@ async def _auth_login(
             if not no_browser:
                 with contextlib.suppress(Exception):
                     webbrowser.open(url)
-            pasted = typer.prompt("Paste the access token (or the full redirect URL)")
+            # Hidden: this *is* the access token (or a URL containing it).
+            pasted = typer.prompt(
+                "Paste the access token (or the full redirect URL)", hide_input=True
+            )
             token = extract_token(pasted)
             if not token:
                 err.print("[red]Couldn't find an access token in that input.[/]")
@@ -2272,7 +2286,7 @@ async def _downloads(as_json: bool) -> None:
         sys.stdout.write("\n")
         return
     if not items:
-        console.print("[dim]No downloads yet.[/] Try [cyan]anime download <title>[/].")
+        console.print('[dim]No downloads yet.[/] Try [cyan]anime download "Frieren"[/].')
         return
     colors = {"done": "green", "downloading": "yellow", "failed": "red", "queued": "dim"}
     table = Table(title="Downloads", title_justify="left", header_style="bold cyan")
@@ -2357,7 +2371,7 @@ async def _favorite_ls(as_json: bool) -> None:
         sys.stdout.write("\n")
         return
     if not items:
-        console.print("[dim]No favorites yet. Add one with[/] anime favorite add <title>")
+        console.print('[dim]No favorites yet. Add one with[/] anime favorite add "Frieren"')
         return
     _print_anime_table("Favorites", [it.anime for it in items])
 
@@ -2480,6 +2494,31 @@ def _force_utf8() -> None:
             pass
 
 
+def _one_line_error(e: BaseException) -> str | None:
+    """A single human sentence for the failures that are the user's environment,
+    not our bug: the network is down, a server said no, a file is missing or
+    locked. ``None`` means "this is a real crash; let it surface".
+
+    Only the host of a failing URL is shown -- stream and API URLs carry tokens
+    in their query strings, and this text ends up pasted into issues.
+    """
+    import httpx
+
+    if isinstance(e, httpx.HTTPStatusError):
+        host = e.request.url.host
+        return f"{host} answered {e.response.status_code} {e.response.reason_phrase}".strip()
+    if isinstance(e, httpx.TimeoutException):
+        return "the request timed out; check your connection and try again"
+    if isinstance(e, httpx.TransportError):
+        return f"could not reach the network ({type(e).__name__}); check your connection"
+    if isinstance(e, httpx.HTTPError):
+        return f"HTTP error: {type(e).__name__}"
+    if isinstance(e, OSError):
+        target = f" {e.filename!r}" if getattr(e, "filename", None) else ""
+        return f"{e.strerror or type(e).__name__}{target}"
+    return None
+
+
 def main() -> None:
     _force_utf8()
     # git-style sugar: `anime <query>` -> `anime play <query>`. Only a bare
@@ -2507,6 +2546,20 @@ def main() -> None:
         if isinstance(e, NoStreamsFound) and e.summary():
             console.print(f"[dim]Tried: {escape(e.summary())}[/]")
         raise SystemExit(2) from None
+    except BrokenPipeError:
+        # `anime list | head`: the reader left, which is not an error. Point
+        # stdout at devnull so the interpreter's exit flush does not complain.
+        with contextlib.suppress(OSError, ValueError):
+            sys.stdout = open(os.devnull, "w")  # noqa: SIM115
+        raise SystemExit(0) from None
+    except Exception as e:
+        # Network and file failures are an environment problem; a traceback
+        # (with locals) reads as a crash in anime-sh. ANIME_SH_DEBUG=1 keeps it.
+        line = None if os.environ.get("ANIME_SH_DEBUG") else _one_line_error(e)
+        if line is None:
+            raise
+        console.print(f"[red]Error:[/] {escape(line)}")
+        raise SystemExit(1) from None
 
 
 if __name__ == "__main__":

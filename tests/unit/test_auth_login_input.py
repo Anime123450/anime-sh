@@ -62,3 +62,62 @@ def test_login_non_interactive_without_id_explains_without_brackets(monkeypatch)
     assert result.exit_code == 1
     assert "anilist.co/settings/developer" in result.output
     assert "<" not in result.output
+
+
+def test_pasted_code_is_read_hidden(monkeypatch):
+    """The code is a credential: it must not be echoed to the terminal."""
+    _stub(monkeypatch, tty=True)
+    asked: list[dict] = []
+    real_prompt = main_mod.typer.prompt
+
+    def spy(text, *a, **k):
+        asked.append({"text": text, "hide": bool(k.get("hide_input"))})
+        return real_prompt(text, *a, **k)
+
+    monkeypatch.setattr(main_mod.typer, "prompt", spy)
+    CliRunner().invoke(app, ["auth", "login", "--no-browser"], input="12345\ns3cret\nTHECODE\n")
+
+    by_text = {a["text"]: a["hide"] for a in asked}
+    assert by_text["Paste the code from the page"] is True
+    assert by_text["Client ID (the number AniList shows)"] is False
+
+
+def test_pasted_access_token_is_read_hidden(monkeypatch):
+    _stub(monkeypatch, tty=True)
+    asked: dict[str, bool] = {}
+    real_prompt = main_mod.typer.prompt
+
+    def spy(text, *a, **k):
+        asked[text] = bool(k.get("hide_input"))
+        return real_prompt(text, *a, **k)
+
+    monkeypatch.setattr(main_mod.typer, "prompt", spy)
+    # Empty secret -> implicit-grant path, which asks for the access token.
+    CliRunner().invoke(app, ["auth", "login", "--no-browser"], input="12345\n\nNOT-A-TOKEN\n")
+
+    assert asked["Paste the access token (or the full redirect URL)"] is True
+
+
+def test_client_id_and_secret_come_from_the_environment(monkeypatch):
+    seen = _stub(monkeypatch, tty=False)
+    monkeypatch.setenv("ANIME_SH_ANILIST_CLIENT_ID", "<555>")
+    monkeypatch.setenv("ANIME_SH_ANILIST_CLIENT_SECRET", "envsecret")
+
+    result = CliRunner().invoke(app, ["auth", "login", "--no-browser"], input="THECODE\n")
+
+    assert result.exit_code == 1, result.output  # the stub stops it after exchange
+    assert seen["client_id"] == "555"
+    assert seen["secret"] == "envsecret"
+    assert "envsecret" not in result.output
+
+
+def test_a_flag_wins_over_the_environment(monkeypatch):
+    seen = _stub(monkeypatch, tty=False)
+    monkeypatch.setenv("ANIME_SH_ANILIST_CLIENT_ID", "111")
+    monkeypatch.setenv("ANIME_SH_ANILIST_CLIENT_SECRET", "envsecret")
+
+    CliRunner().invoke(
+        app, ["auth", "login", "--no-browser", "--client-id", "222"], input="THECODE\n"
+    )
+
+    assert seen["client_id"] == "222"
