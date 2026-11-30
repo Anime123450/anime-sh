@@ -12,6 +12,7 @@ to opening the detail screen directly (`pick=False`).
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 from dataclasses import dataclass
 
@@ -69,8 +70,12 @@ class SourcesScreen(Screen):
     BINDINGS = [("escape", "cancel", "Back")]
 
     def __init__(self, anime: Anime, *, resume_episode: float | None = None,
-                 audio: Audio | None = None, pick: bool = False) -> None:
+                 audio: Audio | None = None, pick: bool = False,
+                 episode: float | None = None) -> None:
         super().__init__()
+        #: The episode the user is about to play. When set, each row says
+        #: whether that source lists it, so the choice isn't blind (TUI-08).
+        self.episode = episode
         self.anime = anime
         self.resume_episode = resume_episode
         self.audio = audio
@@ -127,13 +132,18 @@ class SourcesScreen(Screen):
     def _title_width(self) -> int:
         """Cells for the title column: whatever the row has after the fixed
         provider / episodes / audio columns, the gutter and the page padding."""
-        return source_columns((self.size.width or 100) - 4)
+        return source_columns((self.size.width or 100) - 4,
+                              has_episode=self._show_has())
+
+    def _show_has(self) -> bool:
+        return self.pick and self.episode is not None
 
     def on_resize(self, event) -> None:
         self._paint_shell()
-        tw = source_columns(event.size.width - 4)
+        tw = source_columns(event.size.width - 4, has_episode=self._show_has())
         with contextlib.suppress(Exception):
-            self.query_one("#sources-head", Static).update(source_header(tw))
+            self.query_one("#sources-head", Static).update(
+                source_header(tw, self.episode if self._show_has() else None))
             for item in self.query(SourceItem):
                 item.relayout(tw)
 
@@ -185,14 +195,39 @@ class SourcesScreen(Screen):
 
         head = self.query_one("#sources-head", Static)
         tw = self._title_width()
-        head.update(source_header(tw))
+        show_has = self._show_has()
+        head.update(source_header(tw, self.episode if show_has else None))
         head.display = bool(sources)
         if self.pick:
             lv.append(AutoSourceItem())
         for source in sources:
-            lv.append(SourceItem(source, title_w=tw))
+            lv.append(SourceItem(source, title_w=tw, show_has=show_has))
         lv.index = 0
         lv.focus()
+        if show_has and sources:
+            self._check_episode(list(sources))
+
+    @work(exclusive=True, group="source-episode")
+    async def _check_episode(self, sources: list[SourceOption]) -> None:
+        """Ask every listed source whether it carries ``self.episode``, filling
+        each row in as its answer arrives (a slow provider doesn't hold the
+        rest). A source that can't say reads as "not listed": the service
+        reports a provider that errors as one that lists nothing."""
+        async def one(source: SourceOption) -> None:
+            try:
+                numbers = await self.app.services.playback.available_episodes(
+                    self.anime, audio=source.audio, source=source)
+                has = self.episode in set(numbers)
+            except Exception:  # noqa: BLE001 - a failed check must not kill the picker
+                has = False
+            for item in self.query(SourceItem):
+                if item.source is source:
+                    item.set_has_episode(has, self._title_width())
+
+        try:
+            await asyncio.gather(*(one(s) for s in sources))
+        except Exception as e:  # noqa: BLE001
+            self.notify(f"Couldn't check the sources: {e}", severity="warning")
 
     def _forward(self, source: SourceOption | None) -> None:
         from .detail import DetailScreen
