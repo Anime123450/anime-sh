@@ -25,7 +25,7 @@ from collections.abc import Awaitable, Callable
 from difflib import SequenceMatcher
 
 from ..domain.models import Anime, Status
-from ..domain.titles import season_number, subtitle_conflict
+from ..domain.titles import conflicts_with_any, season_number
 
 log = logging.getLogger(__name__)
 
@@ -183,9 +183,7 @@ def right_season(anime: Anime, title: str | None) -> bool:
         t for t in (anime.title.english, anime.title.romaji, anime.title.preferred) if t
     ]
     wanted = max((season_number(t) for t in names), default=1)
-    return season_number(title) == wanted and not any(
-        subtitle_conflict(t, title) for t in names
-    )
+    return season_number(title) == wanted and not conflicts_with_any(names, title)
 
 
 def season_first(anime: Anime, items: list[dict]) -> list[dict]:

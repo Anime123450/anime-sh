@@ -234,3 +234,50 @@ async def test_the_shorthand_still_cannot_stand_in_for_the_prequel():
     mgr = ProviderManager([Shorthand()], match_timeout_s=5)
     refs = await mgr.resolve_sources(_show("Full-Time Magister"), Audio.SUB)
     assert [r.anime_key for r in refs] == ["s1"], "season 1 got the sequel"
+
+
+MAGICAL_EXPLORER = Anime(
+    id=AnimeId(anilist=169581),
+    title=Title(
+        romaji="Magical★Explorer: Eroge no Yuujin Chara ni Tensei Shitakedo, "
+               "Game Chishiki Tsukatte Jiyuu ni Ikiru",
+        english="Magical Explorer",
+    ),
+)
+
+
+class ShortTitleProvider(SeasonySearchProvider):
+    """Live hianime data (30/11/2026): the show is listed under its short
+    title, and the next-best hit is an unrelated show."""
+
+    async def find_sources(self, anime, audio):
+        return [
+            SourceOption("fake", "right", "Magical★Explorer", 10, audio, 1.0),
+            SourceOption("fake", "wrong", "Magical Sempai", 12, audio, 0.643),
+        ]
+
+
+async def test_a_long_romaji_title_does_not_veto_an_exact_short_one():
+    """AniList's romaji carries the light novel's full subtitle, so the site's
+    short title is a strict subset of it. Counting that as a subtitle conflict
+    threw out the exact match and played Magical Sempai's episode instead."""
+    mgr = ProviderManager([ShortTitleProvider()], match_timeout_s=5)
+
+    refs = await mgr.resolve_sources(MAGICAL_EXPLORER, Audio.SUB)
+    assert [r.anime_key for r in refs] == ["right"], "an unrelated show was picked"
+
+    opts = await mgr.list_sources(MAGICAL_EXPLORER, Audio.SUB)
+    assert [o.anime_key for o in opts] == ["right"]
+
+
+async def test_an_exact_title_still_cannot_bring_a_sequel_in():
+    """The exact-title escape must not reopen the sequel hole: the prequel's
+    entry equals none of the sequel's own titles, so it stays out."""
+    mgr = ProviderManager([SubtitledSequelProvider()], match_timeout_s=5)
+    sequel = Anime(
+        id=AnimeId(anilist=2),
+        title=Title(romaji="Shingeki no Kyojin: The Final Season",
+                    english="Attack on Titan: Final Season"),
+    )
+    refs = await mgr.resolve_sources(sequel, Audio.SUB)
+    assert [r.anime_key for r in refs] == ["final"]

@@ -215,3 +215,16 @@ async def test_hianime_searches_every_term():
     prov = HianimeProvider(http=http)
     assert await prov.find_sources(KAIJU, Audio.SUB) == []
     assert set(http.queries) == {"Kaijuu 8-gou", "Kaiju No. 8"}
+
+
+def test_right_season_accepts_an_exact_short_title_beside_a_long_romaji():
+    anime = Anime(
+        id=AnimeId(anilist=169581),
+        title=Title(
+            romaji="Magical★Explorer: Eroge no Yuujin Chara ni Tensei Shitakedo, "
+                   "Game Chishiki Tsukatte Jiyuu ni Ikiru",
+            english="Magical Explorer",
+        ),
+    )
+    assert m.right_season(anime, "Magical★Explorer")
+    assert not m.right_season(anime, "Magical Explorer: Some Other Arc")
