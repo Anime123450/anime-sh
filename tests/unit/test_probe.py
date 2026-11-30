@@ -92,3 +92,31 @@ async def test_cloudflare_origin_failures_are_rejected(server):
         assert await probe.is_live(_stream(f"{server}/cf.m3u8")) is False
     finally:
         await probe.aclose()
+
+
+async def test_unresolvable_host_is_rejected():
+    # .invalid is reserved (RFC 2606): it can never resolve, like a dead CDN
+    # host (megavid's s-90.megavid.se, NXDOMAIN on 30/11/2026).
+    probe = HttpStreamProbe(timeout=3)
+    try:
+        assert await probe.is_live(_stream("https://cdn.anime-sh.invalid/v.m3u8")) is False
+    finally:
+        await probe.aclose()
+
+
+def test_dns_failure_is_found_through_the_exception_chain():
+    import socket
+
+    import httpx
+
+    from anime_sh.infra.http.probe import _is_dns_failure
+
+    try:
+        try:
+            raise socket.gaierror(11001, "getaddrinfo failed")
+        except socket.gaierror as inner:
+            raise httpx.ConnectError("[Errno 11001]") from inner
+    except httpx.ConnectError as e:
+        assert _is_dns_failure(e) is True
+    assert _is_dns_failure(httpx.ConnectError("Connection refused")) is False
+    assert _is_dns_failure(httpx.ReadTimeout("timed out")) is False
