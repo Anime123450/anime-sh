@@ -23,6 +23,7 @@ from .fakes import FakeLibrary, FakeProbe, FakeProvider, FakeResolver, make_anim
 def _fast_confirm(monkeypatch):
     # Don't wait the real 25s for a stuck stream in tests.
     monkeypatch.setattr(playback_mod, "_CONFIRM_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(playback_mod, "_LAST_RESORT_CONFIRM_S", 0.2)
 
 
 class _Ev:
