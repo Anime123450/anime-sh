@@ -31,7 +31,7 @@ from ...domain.models import (
     StreamCandidate,
 )
 from ...infra.http import CloudflareChallenge, HttpClient, HttpError
-from .._matching import rank_items, scored_matches, search_terms, to_float
+from .._matching import gather_terms, rank_items, scored_matches, to_float
 
 log = logging.getLogger(__name__)
 
@@ -71,22 +71,28 @@ class ReanimeProvider:
         return sources[0].ref() if sources else None
 
     async def find_sources(self, anime: Anime, audio: Audio) -> list[SourceOption]:
-        seen: dict[str, dict] = {}
-        exact: dict | None = None
-        for query in search_terms(anime):
-            data = await self._get_json("/api/v1/search", {"q": query, "limit": 20})
-            items = parse_search(data)
-            for it in items:
-                if anime.id.anilist is not None and it["anilist"] == anime.id.anilist:
-                    exact = {**it, "_score": 1.0}
-            if exact:
-                break
-            for it in scored_matches(anime, items):
-                seen.setdefault(it["id"], it)
-            if seen:
-                break
+        want = anime.id.anilist
 
-        ranked = [exact] if exact else rank_items(anime, list(seen.values()))
+        async def fetch(query: str) -> list[dict]:
+            return parse_search(
+                await self._get_json("/api/v1/search", {"q": query, "limit": 20})
+            )
+
+        def score(a: Anime, items: list[dict]) -> list[dict]:
+            # An exact AniList id outranks any title similarity — and is kept
+            # even when the site's title shares nothing with ours (native-only).
+            exact = [
+                {**it, "_score": 1.0}
+                for it in items if want is not None and it["anilist"] == want
+            ]
+            return exact or scored_matches(a, items)
+
+        scored = await gather_terms(
+            anime, fetch, score=score,
+            decisive=lambda _a, it: want is not None and it["anilist"] == want,
+        )
+        exact = [it for it in scored if want is not None and it["anilist"] == want]
+        ranked = exact[:1] if exact else rank_items(anime, scored)
         count_key = "dub_eps" if audio is Audio.DUB else "sub_eps"
         ranked = [it for it in ranked if (it.get(count_key) or 0) > 0]
         return [
@@ -98,7 +104,15 @@ class ReanimeProvider:
         ]
 
     async def episodes(self, ref: ProviderRef, anime_id: AnimeId) -> list[Episode]:
-        slug, anilist = split_key(ref.anime_key)
+        slug, key_anilist = split_key(ref.anime_key)
+        # The site lists some shows with ``anilist_id: 0`` (Reborn as a Space
+        # Mercenary). Our own AniList id is the authority; the key's is only a
+        # fallback, and a 0 must never reach /api/flix — it answers an empty
+        # server list, which looks like "no sources" rather than "bad request".
+        anilist = anime_id.anilist or key_anilist
+        if not anilist or str(anilist) == "0":
+            log.warning("reanime: no AniList id for %s; cannot fetch servers", slug)
+            return []
         data = await self._get_json(
             f"/api/v1/anime/{quote(slug, safe='')}/episodes", {"limit": 2000}
         )
@@ -123,6 +137,9 @@ class ReanimeProvider:
 
     async def candidates(self, episode: Episode) -> list[StreamCandidate]:
         anilist, num, mal = (episode.episode_key.split("|") + ["", "", ""])[:3]
+        if not anilist or anilist == "0":
+            log.warning("reanime: episode key %r has no AniList id", episode.episode_key)
+            return []
         params = {"mal": mal} if mal else None
         data = await self._get_json(f"/api/flix/{anilist}/{num}", params)
         want = "dub" if episode.provider_ref.audio is Audio.DUB else "sub"
@@ -147,7 +164,8 @@ class ReanimeProvider:
 # Pure JSON parsing (unit-tested without network)
 # --------------------------------------------------------------------------- #
 def split_key(anime_key: str) -> tuple[str, str]:
-    """``anime_key`` is ``<slug>|<anilist_id>``."""
+    """``anime_key`` is ``<slug>|<anilist_id>``; the id is empty when the site
+    lists the show with ``anilist_id: 0``/null (we then use our own)."""
     slug, _, anilist = anime_key.partition("|")
     return slug, anilist
 
@@ -155,15 +173,21 @@ def split_key(anime_key: str) -> tuple[str, str]:
 def parse_search(data: dict) -> list[dict]:
     items: list[dict] = []
     for r in data.get("results") or []:
-        slug, anilist = r.get("anime_id"), r.get("anilist_id")
-        if not slug or not anilist:
+        slug = r.get("anime_id")
+        if not slug:
             continue
+        # ``anilist_id`` is 0/null for some real shows. Keep them — the title
+        # still identifies the show — but never carry the 0 forward.
+        try:
+            anilist = int(r.get("anilist_id") or 0) or None
+        except (TypeError, ValueError):
+            anilist = None
         t = r.get("title") or {}
         title = t.get("english") or t.get("romaji") or t.get("native") or slug
         items.append(
             {
-                "id": f"{slug}|{anilist}",
-                "anilist": int(anilist),
+                "id": f"{slug}|{anilist or ''}",
+                "anilist": anilist,
                 "title": title,
                 "jp": t.get("romaji") or "",
                 "sub_eps": r.get("subbed"),

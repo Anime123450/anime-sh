@@ -2,28 +2,39 @@
 
 We talk to mpv through ``--input-ipc-server`` rather than parsing stdout, which
 is what makes position tracking, resume, and intro-skip actually work. The
-transport differs by OS — a Windows named pipe vs a Unix domain socket — and
-that difference is abstracted here on day one (§14), behind a blocking
-reader thread that feeds an asyncio queue.
+transport differs by OS -- a Windows named pipe vs a Unix domain socket -- and
+that difference is abstracted here on day one (§14).
+
+Both are driven by asyncio itself (``create_pipe_connection`` on the Windows
+Proactor loop, ``create_unix_connection`` elsewhere), so a read that is waiting
+for mpv never occupies a handle that a write needs. That is not a style choice:
+the first version read the Windows pipe from a worker thread through an
+ordinary synchronous handle, and Windows serialises synchronous I/O per handle
+-- every ``seek``/``quit`` the loop wrote waited until mpv next said something.
+Against a stalled host that was a 95 second freeze. ``_ThreadedPipeIpc`` is the
+fallback for a Windows loop without overlapped pipes; there writes go through
+their own thread so the loop at least never blocks on them.
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
 import contextlib
+import io
+import json
+import logging
 import os
+import queue as _queue
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from dataclasses import dataclass
 from typing import AsyncIterator
-
-import logging
+from urllib.parse import urlsplit
 
 from ...domain.errors import PlayerError, PlayerUnavailable
 from ...domain.models import Stream
@@ -33,6 +44,8 @@ from ...domain.subtitles import (
     repair_webvtt,
 )
 
+log = logging.getLogger(__name__)
+
 
 @dataclass(slots=True)
 class MpvEvent:
@@ -41,8 +54,30 @@ class MpvEvent:
     paused: bool
     eof: bool
     # mpv's end-file reason: "eof" (played out) vs "quit"/"stop" (user left).
-    # Only "eof" should trigger auto-next.
+    # Only "eof" should trigger auto-next. "error" means mpv could not play it
+    # (404, DNS failure, stalled host, unsupported format) -- or went away
+    # before ever showing a frame.
     reason: str | None = None
+    # mpv's own words for an "error" (its end-file ``file_error``, e.g.
+    # "loading failed"), so a failed stream can say why instead of just "failed".
+    error: str | None = None
+
+
+# mpv's documented exit statuses. When it dies before the IPC socket is up this
+# is the only account of why we get, and "exited (code 2)" alone explains nothing.
+_EXIT_REASONS = {
+    1: "it failed to initialise",
+    2: "it could not play the stream (not found, refused or unreadable)",
+    3: "some files could not be played",
+}
+
+
+def _exited_early(proc: subprocess.Popen) -> PlayerError:
+    code = proc.returncode
+    why = _EXIT_REASONS.get(code)
+    return PlayerError(
+        f"mpv exited (code {code}) before IPC was ready" + (f": {why}" if why else "")
+    )
 
 
 def _ipc_path() -> str:
@@ -52,111 +87,243 @@ def _ipc_path() -> str:
     return os.path.join(tempfile.gettempdir(), f"anime-sh-{token}.sock")
 
 
-class _Transport:
-    """Blocking line transport over a Windows pipe or Unix socket, bridged to
-    asyncio via a reader thread."""
+# How often to retry connecting while mpv has not created its socket yet.
+_CONNECT_POLL_S = 0.05
+# A message line from mpv is a few hundred bytes; this only bounds a runaway.
+_MAX_LINE_BYTES = 8 * 1024 * 1024
+
+
+class _LineParser:
+    """Bytes in, decoded JSON messages out. Shared by every transport."""
+
+    def __init__(self) -> None:
+        self._buf = b""
+
+    def feed(self, data: bytes) -> list[dict]:
+        self._buf += data
+        *lines, self._buf = self._buf.split(b"\n")
+        if len(self._buf) > _MAX_LINE_BYTES:
+            self._buf = b""  # one runaway line must not become unbounded memory
+        out: list[dict] = []
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(msg, dict):
+                out.append(msg)
+        return out
+
+
+def _encode(obj: dict) -> bytes:
+    return (json.dumps(obj) + "\n").encode()
+
+
+class _IpcProtocol(asyncio.Protocol):
+    def __init__(self, queue: asyncio.Queue) -> None:
+        self._queue = queue
+        self._parser = _LineParser()
+
+    def data_received(self, data: bytes) -> None:
+        for msg in self._parser.feed(data):
+            self._queue.put_nowait(msg)
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        self._queue.put_nowait(None)  # transport closed / mpv gone
+
+
+class _AsyncIpc:
+    """mpv IPC over asyncio's own transports. Nothing here blocks the loop,
+    and cancelling ``connect`` is just cancelling a coroutine."""
 
     def __init__(self, path: str) -> None:
         self._path = path
-        self._win = sys.platform == "win32"
-        self._fp = None  # file-like for Windows pipe
-        self._sock: socket.socket | None = None
+        self.queue: asyncio.Queue[dict | None] = asyncio.Queue()
+        self._transport: asyncio.BaseTransport | None = None
 
-    def connect(self, timeout: float = 10.0, proc=None) -> None:
-        deadline = time.time() + timeout
-        last: Exception | None = None
-        while time.time() < deadline:
-            # If mpv already exited (e.g. a fatal load error), stop waiting —
+    async def _open(self, loop: asyncio.AbstractEventLoop) -> None:
+        def factory() -> _IpcProtocol:
+            return _IpcProtocol(self.queue)
+
+        if sys.platform == "win32":
+            self._transport, _ = await loop.create_pipe_connection(  # type: ignore[attr-defined]
+                factory, self._path
+            )
+        else:
+            self._transport, _ = await loop.create_unix_connection(factory, self._path)
+
+    async def connect(self, timeout: float, proc: subprocess.Popen) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        last: BaseException | None = None
+        while True:
+            # If mpv already exited (e.g. a fatal load error), stop waiting --
             # the IPC pipe is never coming, and we want to fail fast so the
             # caller can try the next stream.
-            if proc is not None and proc.poll() is not None:
-                raise PlayerError(f"mpv exited (code {proc.returncode}) before IPC was ready")
+            if proc.poll() is not None:
+                raise _exited_early(proc)
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
             try:
-                if self._win:
-                    self._fp = open(self._path, "r+b", buffering=0)
-                else:
-                    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                    s.connect(self._path)
-                    self._sock = s
+                # Bounded: on Windows a busy pipe makes the loop retry on its
+                # own, with no end, if we let it. (asyncio.timeout, not
+                # wait_for: wait_for can turn a cancellation that lands as the
+                # attempt fails into that attempt's OSError, and the loop then
+                # carried on connecting for the whole timeout after play() was
+                # cancelled.)
+                async with asyncio.timeout(max(remaining, 0.1)):
+                    await self._open(loop)
                 return
-            except OSError as e:
-                last = e
-                time.sleep(0.1)
+            except OSError as exc:  # not there yet (FileNotFound / refused) or timed out
+                last = exc
+            await asyncio.sleep(_CONNECT_POLL_S)
         raise PlayerError(f"could not connect to mpv IPC at {self._path}: {last}")
 
     def send(self, obj: dict) -> None:
-        data = (json.dumps(obj) + "\n").encode()
-        if self._win:
-            self._fp.write(data)
-            self._fp.flush()
-        else:
-            self._sock.sendall(data)
-
-    def read_line(self) -> bytes:
-        # A concurrent close() (from stop()) can pull the pipe/socket out from
-        # under this blocking read; treat that as a clean EOF, not a crash.
-        try:
-            if self._win:
-                buf = b""
-                while not buf.endswith(b"\n"):
-                    ch = self._fp.read(1)
-                    if not ch:
-                        return buf
-                    buf += ch
-                return buf
-            chunks = b""
-            while not chunks.endswith(b"\n"):
-                ch = self._sock.recv(1)
-                if not ch:
-                    return chunks
-                chunks += ch
-            return chunks
-        except (ValueError, OSError):
-            return b""
+        t = self._transport
+        if t is None or t.is_closing():
+            return
+        with contextlib.suppress(OSError, RuntimeError):
+            t.write(_encode(obj))  # type: ignore[attr-defined]  # buffered, never blocks
 
     def close(self) -> None:
+        t, self._transport = self._transport, None
+        if t is not None:
+            with contextlib.suppress(OSError, RuntimeError):
+                # abort(): drop whatever is still queued. close() would wait to
+                # flush it to a peer that may never read again.
+                t.abort()  # type: ignore[attr-defined]
+
+
+class _ThreadedPipeIpc:
+    """Windows fallback for an event loop without overlapped pipes
+    (``SelectorEventLoop``): a plain synchronous pipe handle.
+
+    Windows serialises synchronous I/O per handle, so a write still waits while
+    the reader thread sits in ``read``: a ``seek`` goes out when mpv next speaks
+    (it does, every second or so, while playing). What this class guarantees is
+    that the *event loop* never waits on the pipe -- writes get their own thread
+    -- and that the handle is closed only by the reader, once its read has
+    returned (closing a handle under a blocked read is undefined). The reader
+    returns when mpv exits, which ``stop()`` makes happen by killing the process
+    rather than by asking nicely and waiting.
+    """
+
+    def __init__(self, path: str) -> None:
+        self._path = path
+        self.queue: asyncio.Queue[dict | None] = asyncio.Queue()
+        self._fp: io.FileIO | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._out: _queue.SimpleQueue[bytes | None] = _queue.SimpleQueue()
+
+    def _try_open(self) -> None:
+        self._fp = open(self._path, "r+b", buffering=0)  # noqa: SIM115 -- closed by the reader thread
+
+    async def connect(self, timeout: float, proc: subprocess.Popen) -> None:
+        loop = self._loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        last: BaseException | None = None
+        while True:
+            if proc.poll() is not None:
+                raise _exited_early(proc)
+            try:
+                # One quick attempt per thread hop; the waiting happens in
+                # asyncio.sleep below, which is what makes this cancellable.
+                await asyncio.to_thread(self._try_open)
+                break
+            except OSError as exc:
+                last = exc
+            if loop.time() >= deadline:
+                raise PlayerError(f"could not connect to mpv IPC at {self._path}: {last}")
+            await asyncio.sleep(_CONNECT_POLL_S)
+        # Daemon threads: a reader parked in read() must not keep the
+        # interpreter alive after the app has exited.
+        threading.Thread(target=self._read_loop, daemon=True, name="mpv-ipc-read").start()
+        threading.Thread(target=self._write_loop, daemon=True, name="mpv-ipc-write").start()
+
+    def _deliver(self, msg: dict | None) -> None:
+        with contextlib.suppress(RuntimeError):  # loop already closed
+            if self._loop is not None:
+                self._loop.call_soon_threadsafe(self.queue.put_nowait, msg)
+
+    def _read_loop(self) -> None:
+        fp = self._fp
+        parser = _LineParser()
         try:
-            if self._win and self._fp is not None:
-                self._fp.close()
-            elif self._sock is not None:
-                self._sock.close()
-        except OSError:
-            pass
+            while fp is not None:
+                try:
+                    data = fp.read(4096)
+                except (ValueError, OSError):
+                    break
+                if not data:
+                    break
+                for msg in parser.feed(data):
+                    self._deliver(msg)
+        finally:
+            self._deliver(None)
+            self._out.put(None)  # release the writer too
+            with contextlib.suppress(Exception):
+                if fp is not None:
+                    fp.close()
+
+    def _write_loop(self) -> None:
+        while True:
+            data = self._out.get()
+            if data is None or self._fp is None:
+                return
+            try:
+                self._fp.write(data)
+            except (ValueError, OSError):
+                return
+
+    def send(self, obj: dict) -> None:
+        self._out.put(_encode(obj))
+
+    def close(self) -> None:
+        self._out.put(None)  # the reader owns the handle; see class docstring
+
+
+def _make_ipc(path: str) -> _AsyncIpc | _ThreadedPipeIpc:
+    loop = asyncio.get_running_loop()
+    if sys.platform == "win32" and not hasattr(loop, "create_pipe_connection"):
+        return _ThreadedPipeIpc(path)
+    return _AsyncIpc(path)
+
+
+def _kill(proc: subprocess.Popen) -> None:
+    """Make sure ``proc`` is gone. Synchronous but bounded: killing is
+    immediate, and this runs on paths (cancellation, failed connect) where an
+    ``await`` may itself be interrupted."""
+    if proc.poll() is not None:
+        return
+    with contextlib.suppress(OSError):
+        proc.kill()
+    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+        proc.wait(timeout=2)
+
+
+# `stop()` asks mpv to quit and waits this long before taking the process away.
+# A healthy mpv exits in well under a second; one stuck on a dead host may not
+# answer at all, and the caller is a UI that is waiting.
+_QUIT_GRACE_S = 1.0
+_TERMINATE_GRACE_S = 1.5
 
 
 class MpvPlaybackHandle:
-    def __init__(self, proc: subprocess.Popen, transport: _Transport) -> None:
+    def __init__(self, proc: subprocess.Popen, transport: _AsyncIpc | _ThreadedPipeIpc) -> None:
         self._proc = proc
         self._t = transport
-        self._queue: asyncio.Queue[dict | None] = asyncio.Queue()
-        self._loop = asyncio.get_event_loop()
-        self._reader = asyncio.to_thread(self._read_loop)
-        self._reader_task = asyncio.ensure_future(self._reader)
-
-    def _read_loop(self) -> None:
-        # Runs in a worker thread; hands parsed messages to the asyncio queue.
-        try:
-            while True:
-                line = self._t.read_line()
-                if not line:
-                    break
-                for part in line.split(b"\n"):
-                    part = part.strip()
-                    if not part:
-                        continue
-                    try:
-                        msg = json.loads(part)
-                    except json.JSONDecodeError:
-                        continue
-                    self._loop.call_soon_threadsafe(self._queue.put_nowait, msg)
-        finally:
-            self._loop.call_soon_threadsafe(self._queue.put_nowait, None)
+        self._queue = transport.queue
+        self._stopping = False
 
     def _send(self, *command) -> None:
-        try:
-            self._t.send({"command": list(command)})
-        except (OSError, PlayerError):
-            pass
+        # Never blocks and never raises: a command to an mpv that is already
+        # gone is simply dropped.
+        self._t.send({"command": list(command)})
 
     async def events(self) -> AsyncIterator[MpvEvent]:
         # Observe the properties we care about; mpv pushes changes.
@@ -166,36 +333,78 @@ class MpvPlaybackHandle:
         position = 0
         duration = 0
         paused = False
+        progressed = False
         while True:
             msg = await self._queue.get()
             if msg is None:  # transport closed / process gone
-                yield MpvEvent(position, duration, paused, eof=True, reason="disconnect")
+                self._queue.put_nowait(None)  # any later events() ends too
+                if self._stopping:
+                    reason, error = "stop", None
+                elif progressed:
+                    reason, error = "disconnect", None
+                else:
+                    # mpv went away without ever showing a frame. Reading that
+                    # as a normal close made a dead stream look like a clean
+                    # end of playback.
+                    code = self._proc.poll()
+                    reason = "error"
+                    error = "mpv closed before playback started" + (
+                        f" (exit code {code})" if code is not None else ""
+                    )
+                    log.info("mpv: %s", error)
+                yield MpvEvent(position, duration, paused, eof=True, reason=reason, error=error)
                 return
             event = msg.get("event")
             if event == "property-change":
                 name, value = msg.get("name"), msg.get("data")
                 if name == "time-pos" and value is not None:
                     position = int(value)
+                    progressed = progressed or position > 0
                     yield MpvEvent(position, duration, paused, eof=False)
                 elif name == "duration" and value is not None:
                     duration = int(value)
                 elif name == "pause":
                     paused = bool(value)
-            elif event in ("end-file", "shutdown"):
+            elif event in (
+                "end-file", "shutdown",
+            ):
                 reason = msg.get("reason", "eof" if event == "end-file" else "shutdown")
-                yield MpvEvent(position, duration, paused, eof=True, reason=reason)
+                error = None
+                if reason == "error":
+                    error = str(msg.get("file_error") or "unknown error")
+                    log.info("mpv could not play the stream: %s", error)
+                yield MpvEvent(position, duration, paused, eof=True, reason=reason, error=error)
                 return
 
     async def seek(self, seconds: int) -> None:
         self._send("seek", seconds, "absolute")
 
+    async def _wait_exit(self, timeout: float) -> bool:
+        deadline = time.monotonic() + timeout
+        while self._proc.poll() is None:
+            if time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(0.05)
+        return True
+
     async def stop(self) -> None:
-        self._send("quit")
-        self._t.close()
+        """Close mpv, within a few seconds, whatever state it is in.
+
+        ``quit`` is only a courtesy: mpv blocked on a stalled host may never act
+        on it, so after a short grace the process is terminated and then killed.
+        Safe to call twice, and it does not leave mpv behind when cancelled.
+        """
+        self._stopping = True
         try:
-            await asyncio.to_thread(self._proc.wait, 5)
-        except Exception:
-            self._proc.terminate()
+            if self._proc.poll() is None:
+                self._send("quit")
+                if not await self._wait_exit(_QUIT_GRACE_S):
+                    with contextlib.suppress(OSError):
+                        self._proc.terminate()
+                    await self._wait_exit(_TERMINATE_GRACE_S)
+        finally:
+            _kill(self._proc)  # no-op when it already exited
+            self._t.close()
 
     async def wait(self) -> None:
         """Block until playback finishes (EOF or the window is closed)."""
@@ -246,10 +455,12 @@ _BUFFER_ARGS = (
     "--demuxer-readahead-secs=20",
     "--demuxer-max-bytes=400MiB",
     "--demuxer-max-back-bytes=100MiB",
+    # mpv's default is 60 s per network operation. A host that accepts the
+    # connection and then says nothing is not worth waiting a minute on when the
+    # next source is a keypress away; 15 s still outlasts a slow-but-alive CDN.
+    "--network-timeout=15",
 )
 
-
-log = logging.getLogger(__name__)
 
 _MAX_SUBTITLE_BYTES = 16 * 1024 * 1024
 _SUBTITLE_KEEP_S = 24 * 3600
@@ -347,6 +558,70 @@ def _localize_subtitle(stream: Stream) -> str | None:
         return None
 
 
+def check_media_url(url: str) -> str:
+    """The URL to hand to a player, or ``PlayerError``.
+
+    Only ``http(s)`` and a local file that exists are playable here. Everything
+    else is refused rather than passed on: a URL is untrusted text from a
+    provider, and as a bare argv item ``-o=...`` is an option while
+    ``edl://``, ``ytdl://`` or ``file:///`` makes the player read something
+    nobody chose. The local proxy's ``http://127.0.0.1:port/...`` URLs are
+    ordinary http.
+    """
+    if not isinstance(url, str) or not url.strip():
+        raise PlayerError("the stream has no URL to play")
+    if any(c in url for c in "\r\n\x00"):
+        raise PlayerError("the stream URL contains control characters; refusing to play it")
+    parts = urlsplit(url)
+    if parts.scheme.lower() in ("http", "https") and parts.netloc:
+        return url
+    # A Windows path ("C:\\x.mp4") parses with scheme "c", so test the path
+    # itself rather than reasoning about the scheme.
+    if os.path.exists(url):
+        return url
+    raise PlayerError(
+        f"refusing to play {url[:80]!r}: not an http(s) URL or an existing local file"
+    )
+
+
+def _is_fetchable(url: str) -> bool:
+    """An http(s) URL or an existing local file -- for the secondary inputs
+    (audio / subtitle tracks), which are skipped rather than fatal."""
+    try:
+        check_media_url(url)
+    except PlayerError:
+        return False
+    return True
+
+
+def _spawn_blocking(args: list[str]) -> subprocess.Popen:
+    # Detach stdio so the console build can never block on a shared terminal.
+    return subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _reap_orphan(fut: asyncio.Future) -> None:
+    if not fut.cancelled() and fut.exception() is None:
+        _kill(fut.result())
+
+
+async def _spawn(args: list[str]) -> subprocess.Popen:
+    """Start mpv without blocking the loop, and without losing it if cancelled.
+
+    ``to_thread`` abandons its result when the awaiting task is cancelled, so a
+    ``Popen`` that completes a moment later is a running mpv no one holds. The
+    shielded future keeps going and the callback kills what it produced.
+    """
+    loop = asyncio.get_running_loop()
+    fut = loop.run_in_executor(None, _spawn_blocking, args)
+    try:
+        return await asyncio.shield(fut)
+    except asyncio.CancelledError:
+        fut.add_done_callback(_reap_orphan)
+        raise
+    except OSError as exc:
+        raise PlayerError(f"could not start mpv: {exc}") from exc
+
+
 class MpvPlayer:
     name = "mpv"
 
@@ -360,6 +635,7 @@ class MpvPlayer:
     def _build_args(self, binary: str, stream: Stream, title: str,
                     start_s: int, ipc_path: str,
                     subtitle_path: str | None = None) -> list[str]:
+        url = check_media_url(stream.url)
         args = [
             binary,
             f"--input-ipc-server={ipc_path}",
@@ -367,6 +643,11 @@ class MpvPlayer:
             "--no-terminal",
             "--keep-open=no",
             "--idle=no",
+            # mpv hands any URL it opens to yt-dlp first. Our streams are
+            # already resolved, so that only cost time: a plain 404 took 6-18 s
+            # to be reported (a youtube-dl probe, then the real failure) against
+            # 0 s without it. `player.args` comes later and can turn it back on.
+            "--ytdl=no",
             "--user-agent=" + (stream.headers.get("User-Agent") or _DEFAULT_UA),
             *_BUFFER_ARGS,
         ]
@@ -376,29 +657,44 @@ class MpvPlayer:
         if start_s > 0:
             args.append(f"--start=+{start_s}")
         if stream.audio_url:
-            # The resolver split a multi-dub master into variant + audio track;
-            # --referrer/--user-agent are global, so this input gets them too.
-            args.append(f"--audio-file={stream.audio_url}")
+            if _is_fetchable(stream.audio_url):
+                # The resolver split a multi-dub master into variant + audio
+                # track; --referrer/--user-agent are global, so this input gets
+                # them too.
+                args.append(f"--audio-file={stream.audio_url}")
+            else:
+                log.warning("skipping audio track with unsupported URL %r",
+                            stream.audio_url[:80])
         language = player_language_tags(stream.preferred_subtitle_language)
         if language:
             args.append(f"--slang={language}")
-        # Any non-Referer/UA headers still go through the generic field.
-        extra_headers = {
-            k: v for k, v in stream.headers.items()
-            if k.lower() not in ("referer", "user-agent")
-        }
-        if extra_headers:
-            fields = ",".join(f"{k}: {v}" for k, v in extra_headers.items())
-            args.append(f"--http-header-fields={fields}")
+        # Any non-Referer/UA headers still go through the generic field -- one
+        # option per header. The single `--http-header-fields=a: b,c: d` form
+        # splits on commas, so a value containing one (a cookie, an Accept
+        # list) became two broken headers.
+        for name, value in stream.headers.items():
+            if name.lower() in ("referer", "user-agent"):
+                continue
+            if (not name.strip() or ":" in name
+                    or any(c in f"{name}{value}" for c in "\r\n\x00")):
+                log.warning("dropping malformed HTTP header %r", name[:40])
+                continue
+            args.append(f"--http-header-fields-append={name}: {value}")
         subtitles = prioritize_subtitles(
             stream.subtitles, stream.preferred_subtitle_language
         )
         if subtitles:
-            # One explicitly selected external track makes app metadata decisive;
-            # mpv cannot infer the provider's language label from the URL itself.
-            args.append(f"--sub-file={subtitle_path or subtitles[0].url}")
+            sub = subtitle_path or subtitles[0].url
+            if _is_fetchable(sub):
+                # One explicitly selected external track makes app metadata
+                # decisive; mpv cannot infer the provider's language label from
+                # the URL itself.
+                args.append(f"--sub-file={sub}")
+            else:
+                log.warning("skipping subtitle track with unsupported URL %r", sub[:80])
         args += self._extra_args
-        args.append(stream.url)
+        # "--" ends option parsing: whatever the URL looks like, it is a file.
+        args += ["--", url]
         return args
 
     async def play(
@@ -409,21 +705,21 @@ class MpvPlayer:
             raise PlayerUnavailable(f"{self._binary} not found on PATH")
 
         path = _ipc_path()
+        check_media_url(stream.url)  # fail before spending time on subtitles
         local_sub = await _localize_subtitle_bounded(stream)
         args = self._build_args(binary, stream, title, start_s, path,
                                 subtitle_path=local_sub)
 
-        # Detach stdio so the console build can never block on a shared terminal.
-        proc = await asyncio.to_thread(
-            lambda: subprocess.Popen(
-                args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-            )
-        )
-        transport = _Transport(path)
+        proc = await _spawn(args)
+        ipc = _make_ipc(path)
         try:
-            await asyncio.to_thread(transport.connect, 10.0, proc)
-        except PlayerError:
-            with contextlib.suppress(Exception):
-                proc.terminate()
+            await ipc.connect(10.0, proc)
+            return MpvPlaybackHandle(proc, ipc)
+        except BaseException:
+            # Not just PlayerError: a cancelled play() (the user pressed Back,
+            # the app is quitting) raises CancelledError here, and that used to
+            # skip the cleanup and leave a visible mpv window nobody could
+            # reach. Whatever went wrong, the process we started is ours to end.
+            _kill(proc)
+            ipc.close()
             raise
-        return MpvPlaybackHandle(proc, transport)
