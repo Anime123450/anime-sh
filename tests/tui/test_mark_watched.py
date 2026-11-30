@@ -1,4 +1,5 @@
-"""Marking watched: a refresh never cancels the write (TUI-12)."""
+"""Marking watched: a refresh never cancels the write (TUI-12), and "Marked"
+is only said when something was saved (TUI-15)."""
 
 from __future__ import annotations
 
@@ -88,3 +89,50 @@ async def test_two_quick_marks_both_land():
         lib.gate.set()
         await app.workers.wait_for_complete()
         assert lib.cancelled == 0 and lib.finished == 2
+
+
+async def test_failed_write_does_not_say_marked():
+    lib = GatedLibrary(error=RuntimeError("disk full"))
+    lib.gate.set()
+    app = await _open(lib)
+    async with app.run_test() as pilot:
+        d = await _detail(app, pilot)
+        d._mark_episodes_up_to(3)
+        await app.workers.wait_for_complete()
+        msgs = _messages(app)
+        assert any("Could not mark episode: disk full" in m for m in msgs)
+        assert not any(m.startswith("Marked") for m in msgs)
+
+
+async def test_nothing_written_says_why_instead_of_marked():
+    lib = GatedLibrary(result="empty")
+    lib.gate.set()
+    app = await _open(lib)
+    async with app.run_test() as pilot:
+        d = await _detail(app, pilot)
+        d._mark_episodes_up_to(3)
+        await app.workers.wait_for_complete()
+        msgs = _messages(app)
+        assert any(m.startswith("Nothing was saved") for m in msgs)
+        assert not any(m.startswith("Marked") for m in msgs)
+
+
+async def test_missing_library_says_why_instead_of_marked():
+    class NoMark:
+        async def progress_for(self, anime_id):
+            return []
+
+        async def favorites(self):
+            return []
+
+        async def continue_watching(self, *, limit=20):
+            return []
+
+    app = await _open(NoMark())
+    async with app.run_test() as pilot:
+        d = await _detail(app, pilot)
+        d._mark_episodes_up_to(3)
+        await app.workers.wait_for_complete()
+        msgs = _messages(app)
+        assert any(m.startswith("Nothing was saved") for m in msgs)
+        assert not any(m.startswith("Marked") for m in msgs)
