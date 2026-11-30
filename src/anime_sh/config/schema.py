@@ -64,17 +64,20 @@ class ProvidersConfig(BaseModel):
     # install still trying it first. This knob is the user's; the built-in
     # priorities, maintained next to the provider code, are the default.
     preferred: list[str] = Field(default_factory=list)
-    # anikoto off by default (2026-11-08): every server it lists is a megaplay
-    # embed, and megaplay's getSources now returns only an encrypted `enc`
-    # playlist (see resolvers/vidtube). Trying it only delays the fallback and
-    # puts unplayable entries in the source picker. `anime providers enable
-    # anikoto` turns it back on if megaplay ever serves in the clear again.
-    disabled: list[str] = Field(default_factory=lambda: ["anikoto"])
+    # Empty by default. anikoto was off from 2026-11-08 while megaplay's
+    # encrypted `enc` playlist had no decryptor; resolvers/vidtube/crypto.py
+    # opens it since 2026-11-24, so every shipped provider is on again.
+    disabled: list[str] = Field(default_factory=list)
     #: How long one provider gets to list an episode's stream candidates.
     #: Separate from the match budget below because the two sit at different
     #: points: matching runs on every search, across providers in parallel,
     #: with someone waiting on it.
     timeout_s: float = Field(default=8.0, gt=0)
+    #: How long one provider gets to list its episodes. Had no deadline at all:
+    #: a provider behind a slow mirror held the whole fallback walk for the
+    #: HTTP client's worst case (~45 s) before the next provider was tried.
+    #: Bounded above (R12) so a typo cannot park playback for an hour.
+    episodes_timeout_s: float = Field(default=8.0, gt=0, le=120)
     #: How long one provider gets to match a title. Was hardcoded, so raising
     #: `timeout_s` on a slow connection still left matching cut off at four
     #: seconds - and matching is the step that has to succeed first.

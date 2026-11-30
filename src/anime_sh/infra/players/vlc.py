@@ -42,7 +42,7 @@ from urllib.request import Request, urlopen
 from ...domain.errors import PlayerError, PlayerUnavailable
 from ...domain.models import Stream
 from ...domain.subtitles import player_language_tags, prioritize_subtitles, repair_webvtt
-from .mpv import _DEFAULT_UA
+from .mpv import _DEFAULT_UA, _is_fetchable, check_media_url
 from .vlc_http import VlcAuthRejected, VlcControlError, VlcHttpClient, VlcUnreachable
 
 log = logging.getLogger(__name__)
@@ -330,12 +330,20 @@ class VlcPlayer:
         subs = prioritize_subtitles(
             stream.subtitles, stream.preferred_subtitle_language
         )
+        # Secondary inputs are as untrusted as the stream URL: an unsupported
+        # one costs that track, not the episode.
+        slaves = [stream.audio_url] if stream.audio_url and _is_fetchable(stream.audio_url) else []
         if subs:
-            argv.append(f"--sub-file={default_subtitle_path or subs[0].url}")
-            if len(subs) > 1:
-                argv.append("--input-slave=" + "#".join(s.url for s in subs[1:]))
+            first = default_subtitle_path or subs[0].url
+            if _is_fetchable(first):
+                argv.append(f"--sub-file={first}")
+            slaves += [s.url for s in subs[1:] if _is_fetchable(s.url)]
+        if slaves:
+            # The separate audio track (a split multi-dub master) rides here too.
+            argv.append("--input-slave=" + "#".join(slaves))
         argv += self.extra_args
-        argv.append(stream.url)
+        # "--" ends option parsing, so a URL can never be read as a VLC option.
+        argv += ["--", check_media_url(stream.url)]
         # Per-input, after the URL: vlc.exe sets its own user agent on the
         # libvlc instance after parsing the command line, so a global
         # --http-user-agent is silently replaced by "VLC/3.x" (seen on 3.0.23).
@@ -356,6 +364,7 @@ class VlcPlayer:
                 "(`anime config set player.name mpv`), which supports them."
             )
 
+        check_media_url(stream.url)  # refuse before downloading subtitles or launching
         subs = prioritize_subtitles(
             stream.subtitles, stream.preferred_subtitle_language
         )

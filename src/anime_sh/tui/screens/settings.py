@@ -29,6 +29,7 @@ from textual.screen import Screen
 from textual.widgets import Input, Label, ListItem, ListView, Static
 
 from ...app.settings import SettingInfo, SettingsService
+from ..guard import guarded
 from ..themes import available
 
 log = logging.getLogger(__name__)
@@ -366,6 +367,7 @@ class SettingsScreen(Screen):
         except Exception:
             return []
 
+    @guarded("Couldn't load settings")
     async def _populate(self) -> None:
         lv = self._list()
         await lv.clear()

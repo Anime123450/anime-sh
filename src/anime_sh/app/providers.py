@@ -10,6 +10,12 @@ Guarantees the rest of the app relies on:
   deprioritised) until a cooldown probe succeeds — so a dead site stops costing
   every search its timeout. Breaker state is persisted, so it survives restarts.
 
+* Playback never runs out of providers while one is left. A walk matches the
+  first ``parallel`` providers (tier 1), then -- only if none of those played --
+  the rest (tier 2), and finally the ones whose breaker is open (tier 3, a last
+  resort: an open breaker is a hint that a site is dead, not proof). See
+  :meth:`source_tiers`.
+
 When no :class:`HealthStore` is wired the manager behaves exactly as before
 (attempt all in priority order) — the breaker is purely additive.
 """
@@ -18,13 +24,16 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import AsyncIterator
 from datetime import datetime, timezone
 
-from ..domain.errors import ProviderError
+from ..domain.errors import ProviderError, ProviderTimeout
 from ..domain.health import CircuitBreaker
 from ..domain.models import (
     Anime,
+    AnimeId,
     Audio,
+    BreakerState,
     Episode,
     ProviderHealth,
     ProviderRef,
@@ -50,6 +59,7 @@ class ProviderManager:
         preferred: list[str] | None = None,
         match_timeout_s: float = 4.0,
         candidates_timeout_s: float = 8.0,
+        episodes_timeout_s: float = 8.0,
         health_store: HealthStore | None = None,
         breaker: CircuitBreaker | None = None,
     ) -> None:
@@ -61,6 +71,8 @@ class ProviderManager:
         self._parallel = parallel
         self._match_timeout = match_timeout_s
         self._candidates_timeout = candidates_timeout_s
+        # Read by PlaybackService, which wraps `provider.episodes` in it.
+        self.episodes_timeout_s = episodes_timeout_s
         self._health = health_store
         self._breaker = breaker or CircuitBreaker()
 
@@ -74,28 +86,30 @@ class ProviderManager:
     def providers(self) -> list[Provider]:
         return list(self._providers)
 
-    async def resolve_sources(
-        self, anime: Anime, audio: Audio = Audio.SUB
-    ) -> list[ProviderRef]:
-        """Fan out to providers to map ``anime`` to provider-native refs.
+    async def _plan(
+        self, anime: Anime, audio: Audio
+    ) -> tuple[list[Provider], list[Provider], list[Provider]]:
+        """``(tier 1, tier 2, parked)`` -- who to ask, in order.
 
-        Providers whose breaker is open (and still cooling down) are skipped;
-        the rest are tried healthiest-first, then by priority. A provider that
-        times out, errors, or returns ``None`` contributes no ref.
+        Providers whose breaker is open (and still cooling down) are *parked*
+        rather than dropped: the rest are tried healthiest-first, then by
+        priority, and parked ones are the last resort. The first ``parallel``
+        healthy providers are tier 1; every other healthy one is tier 2. Before
+        this, ``eligible[:parallel]`` was all there ever was, so with seven
+        providers the last two were never asked and a failed tier 1 was the end
+        of the line.
         """
         if self._health is None:
-            selected = self._providers[: self._parallel]
-            results = await asyncio.gather(
-                *(self._match_guarded(p, anime, audio) for p in selected)
-            )
-            return [ref for ref in results if ref is not None]
+            n = self._parallel
+            return self._providers[:n], self._providers[n:], []
 
         now = _now()
         healths = {p.name: await self._health_for(p.name) for p in self._providers}
-        eligible = [
+        healthy = [
             p for p in self._providers
             if self._breaker.should_attempt(healths[p.name], now)
         ]
+        parked = [p for p in self._providers if p not in healthy]
         # Skipping a dead provider is a win only because another one is still
         # standing. With every breaker open there is nothing to fall back to, so
         # skipping saves a few seconds and costs the search outright — and the
@@ -104,19 +118,85 @@ class ProviderManager:
         # Probe anyway: a search that returns nothing is the same result either
         # way, and if the connection is back this closes the breakers instead of
         # leaving the app dead for the rest of the cooldown.
-        if not eligible:
-            eligible = list(self._providers)
-        eligible.sort(
-            key=lambda p: (self._breaker.rank(healths[p.name], now), self._order_key(p))
-        )
-        selected = eligible[: self._parallel]
-        results = await asyncio.gather(
-            *(
-                self._match_recorded(p, anime, audio, healths[p.name], now)
-                for p in selected
+        if not healthy:
+            healthy, parked = parked, []
+
+        def key(p: Provider):
+            return (self._breaker.rank(healths[p.name], now), self._order_key(p))
+
+        healthy.sort(key=key)
+        parked.sort(key=key)
+        return healthy[: self._parallel], healthy[self._parallel:], parked
+
+    async def _match_group(
+        self, group: list[Provider], anime: Anime, audio: Audio
+    ) -> list[ProviderRef]:
+        if not group:
+            return []
+        if self._health is None:
+            results = await asyncio.gather(
+                *(self._match_guarded(p, anime, audio) for p in group)
             )
-        )
+        else:
+            results = await asyncio.gather(
+                *(self._match_recorded(p, anime, audio) for p in group)
+            )
         return [ref for ref in results if ref is not None]
+
+    async def source_tiers(
+        self, anime: Anime, audio: Audio = Audio.SUB
+    ) -> AsyncIterator[list[ProviderRef]]:
+        """Lazily yield the refs of each tier of providers, best tier first.
+
+        Nothing in a later tier is contacted until the consumer asks for it, so
+        the common case -- tier 1 plays -- costs exactly what it always did.
+        A tier with no match yields ``[]`` (the consumer just asks for the next).
+        """
+        tier1, tier2, parked = await self._plan(anime, audio)
+        for group in (tier1, tier2, parked):
+            if group:
+                yield await self._match_group(group, anime, audio)
+
+    async def resolve_sources(
+        self, anime: Anime, audio: Audio = Audio.SUB
+    ) -> list[ProviderRef]:
+        """Map ``anime`` to provider-native refs across *every* usable provider.
+
+        For callers that want the whole picture at once (the episode list shows
+        the union of what providers carry); playback walks :meth:`source_tiers`
+        instead so it stays lazy. Breaker-open providers are asked only when
+        nothing else matched. A provider that times out, errors, or returns
+        ``None`` contributes no ref.
+        """
+        tier1, tier2, parked = await self._plan(anime, audio)
+        refs = await self._match_group(tier1 + tier2, anime, audio)
+        if not refs:
+            refs = await self._match_group(parked, anime, audio)
+        return refs
+
+    async def episodes_for(self, ref: ProviderRef, anime_id: AnimeId) -> list[Episode]:
+        """The episodes ``ref``'s provider lists, within ``episodes_timeout_s``.
+
+        Raises :class:`ProviderError` (:class:`ProviderTimeout` when it was just
+        slow) instead of returning ``[]`` so the playback walk can tell "this
+        provider does not have the episode" (move on, healthy) from "this
+        provider could not tell me" (move on, and count it against the breaker).
+        This call had no deadline at all, so one provider behind a slow mirror
+        held the whole walk for the HTTP client's worst case.
+        """
+        provider = self._by_name(ref.provider)
+        if provider is None:
+            raise ProviderError(f"provider {ref.provider!r} is not installed")
+        try:
+            async with asyncio.timeout(self.episodes_timeout_s):
+                return list(await provider.episodes(ref, anime_id))
+        except TimeoutError as e:
+            raise ProviderTimeout(f"no answer in {self.episodes_timeout_s:g}s") from e
+        except ProviderError:
+            raise
+        except Exception as e:  # a plugin bug must never crash the walk  # noqa: BLE001
+            log.warning("provider %s episodes crashed: %s", ref.provider, e)
+            raise ProviderError(f"{type(e).__name__}: {e}") from e
 
     async def candidates_for(self, episode: Episode) -> list[StreamCandidate]:
         """Ordered stream candidates for an episode from its owning provider."""
@@ -192,7 +272,13 @@ class ProviderManager:
                     "priority": p.priority,
                     "status": self._breaker.status(health, now),
                     "consecutive_failures": health.consecutive_failures,
-                    "opened_at": health.opened_at.isoformat() if health.opened_at else None,
+                    # A closed breaker's opened_at is only the "one timeout
+                    # seen" mark (see CircuitBreaker.record_timeout).
+                    "opened_at": (
+                        health.opened_at.isoformat()
+                        if health.opened_at and health.state is BreakerState.OPEN
+                        else None
+                    ),
                 }
             )
         return out
@@ -231,14 +317,21 @@ class ProviderManager:
 
     async def _match_recorded(
         self, provider: Provider, anime: Anime, audio: Audio,
-        health: ProviderHealth, now: datetime,
     ) -> ProviderRef | None:
-        ref, ok = await self._match_outcome(provider, anime, audio)
-        updated = (
-            self._breaker.record_success(health, now)
-            if ok
-            else self._breaker.record_failure(health, now)
-        )
+        ref, status = await self._match_outcome(provider, anime, audio)
+        # Read *after* the match, not before: a tier-2 provider's row may have
+        # been written by playback while tier 1 was being walked, and saving a
+        # stale copy would erase that.
+        health = await self._health_for(provider.name)
+        now = _now()
+        if status == "ok":
+            # Matching only says the site answers: it must not wipe the playback
+            # failures that opened (or are about to open) the breaker.
+            updated = self._breaker.record_match_ok(health, now)
+        elif status == "timeout":
+            updated = self._breaker.record_timeout(health, now)
+        else:
+            updated = self._breaker.record_failure(health, now)
         if updated != health and self._health is not None:
             await self._health.save(updated)
         return ref
@@ -292,20 +385,24 @@ class ProviderManager:
 
     async def _match_outcome(
         self, provider: Provider, anime: Anime, audio: Audio
-    ) -> tuple[ProviderRef | None, bool]:
-        """Return (ref-or-None, provider_is_healthy). A provider that responds
-        without an error is healthy even when it has no match for this show;
-        only timeouts/errors count against the breaker."""
+    ) -> tuple[ProviderRef | None, str]:
+        """Return ``(ref-or-None, status)`` with status ``ok`` / ``timeout`` /
+        ``error``. A provider that responds without an error is ``ok`` even when
+        it has no match for this show; only timeouts/errors count against the
+        breaker, and a timeout counts for less than an error."""
         try:
             async with asyncio.timeout(self._match_timeout):
                 ref = await self._best_ref(provider, anime, audio)
-            return ref, True
-        except (TimeoutError, ProviderError) as e:
+            return ref, "ok"
+        except TimeoutError as e:
+            log.debug("provider %s match timed out: %s", provider.name, e)
+            return None, "timeout"
+        except ProviderError as e:
             log.debug("provider %s match failed: %s", provider.name, e)
-            return None, False
+            return None, "error"
         except Exception as e:  # a plugin bug must never crash a search
             log.warning("provider %s match crashed: %s", provider.name, e)
-            return None, False
+            return None, "error"
 
     # -- guards (no-health path) -------------------------------------------- #
     async def _match_guarded(

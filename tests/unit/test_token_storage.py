@@ -58,7 +58,9 @@ def test_the_token_file_is_created_restricted_not_widened_then_narrowed(
     real_open = os.open
 
     def spy(path, flags, mode=0o777, *a, **kw):
-        if str(path).endswith("token.json"):
+        # The atomic write creates a sibling temp file (".token.json.<rand>.tmp")
+        # and renames it over the real one, so match on the name, not the suffix.
+        if "token.json" in os.path.basename(str(path)):
             seen["flags"], seen["mode"] = flags, mode
         return real_open(path, flags, mode, *a, **kw)
 

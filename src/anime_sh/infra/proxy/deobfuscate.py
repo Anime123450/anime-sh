@@ -17,11 +17,13 @@ from __future__ import annotations
 import base64
 import contextlib
 import logging
+import re
 import secrets
+import sys
 import threading
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 import httpx
 
@@ -79,6 +81,20 @@ def _subtitle_content_type(url: str) -> str:
     return "text/plain"
 
 
+def decode_xor_playlist(body: str, key: bytes) -> str:
+    """Undo flixcloud's playlist wrapping: base64(XOR(text, key)).
+
+    Clear playlists (already ``#EXTM3U``) pass through untouched.
+    """
+    if body.lstrip().startswith("#EXTM3U") or not key:
+        return body
+    raw = base64.b64decode(body.strip())
+    return bytes(c ^ key[i % len(key)] for i, c in enumerate(raw)).decode("utf-8")
+
+
+_TAG_URI_RE = re.compile(r'URI="([^"]+)"')
+
+
 def strip_media_prefix(data: bytes) -> bytes:
     """Strip a decoy prefix (e.g. a fake PNG header) before real MPEG-TS.
 
@@ -91,15 +107,41 @@ def strip_media_prefix(data: bytes) -> bytes:
     return data
 
 
+class _QuietServer(ThreadingHTTPServer):
+    """``ThreadingHTTPServer`` whose handler errors go to the log, not stderr.
+
+    The stock ``handle_error`` prints a full traceback to stderr. mpv drops
+    keep-alive connections whenever it seeks or stops (``ConnectionAbortedError``
+    / WinError 10053 on Windows), and that text landed on the terminal under the
+    TUI and corrupted the screen. A dropped connection is routine; anything else
+    is a bug worth a traceback -- in the log file, where it can be found.
+    """
+
+    daemon_threads = True
+
+    def handle_error(self, request, client_address) -> None:  # noqa: ARG002
+        exc = sys.exc_info()[1]
+        if isinstance(exc, OSError):  # ConnectionError and friends
+            log.debug("proxy: connection from %s dropped: %s", client_address, exc)
+        elif getattr(self, "closing", False):
+            log.debug("proxy: request abandoned while stopping: %r", exc)
+        else:
+            log.warning("proxy: unhandled error serving %s", client_address,
+                        exc_info=True)
+
+    def server_close(self) -> None:
+        self.closing = True
+        super().server_close()
+
+
 class DeobfuscatingProxy:
     """Rewrites obfuscated-CDN streams to play through a local strip-proxy."""
 
     def __init__(self) -> None:
-        self._server: ThreadingHTTPServer | None = None
+        self._server: _QuietServer | None = None
+        self._thread: threading.Thread | None = None
         self._base: str | None = None
-        self._client = httpx.Client(
-            headers={"User-Agent": AGENT}, follow_redirects=True, timeout=25
-        )
+        self._client = self._new_client()
         self._lock = threading.Lock()
         # The URL to fetch comes from the query string, so without this the
         # proxy is a forwarding proxy on loopback with no door on it: while an
@@ -117,6 +159,12 @@ class DeobfuscatingProxy:
         # too means not putting the URL in argv at all, which is a larger
         # change than this one.
         self._token = secrets.token_urlsafe(32)
+
+    @staticmethod
+    def _new_client() -> httpx.Client:
+        return httpx.Client(
+            headers={"User-Agent": AGENT}, follow_redirects=True, timeout=25
+        )
 
     # -- public API --------------------------------------------------------- #
     def rewrite(self, stream: Stream) -> Stream:
@@ -136,15 +184,40 @@ class DeobfuscatingProxy:
             for sub in stream.subtitles
         )
         # Headers are baked into the proxy now, so mpv needs none.
+        kind = "pl" if stream.playlist_key else None
+        pk = stream.playlist_key or ""
+        audio_url = (
+            self._proxy_url(stream.audio_url, referer, kind=kind, pk=pk)
+            if stream.audio_url else None
+        )
         return replace(
-            stream, url=self._proxy_url(stream.url, referer), headers={}, subtitles=subs
+            stream,
+            url=self._proxy_url(stream.url, referer, kind=kind, pk=pk),
+            headers={}, subtitles=subs, audio_url=audio_url,
         )
 
     def stop(self) -> None:
-        if self._server is not None:
-            self._server.shutdown()
-            self._server = None
-        self._client.close()
+        """Stop serving and release everything. Safe to call twice, and a later
+        ``rewrite()`` starts a fresh server (its URLs are valid, not dead)."""
+        with self._lock:
+            server, thread = self._server, self._thread
+            self._server = self._thread = None
+            self._base = None  # rewrite() after this must not hand out dead URLs
+            client = self._client
+        if server is not None:
+            server.closing = True  # type: ignore[attr-defined]  # quiet in-flight failures
+            # shutdown() waits for serve_forever() to notice, so only call it
+            # for a loop that is running -- on a server whose thread never
+            # started it would wait forever.
+            if thread is not None and thread.is_alive():
+                server.shutdown()
+            server.server_close()  # release the listening socket
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(timeout=2)
+        # Closing the client also aborts handler threads still reading from a
+        # stalled origin, rather than leaving them for the 25 s read timeout.
+        # Those handlers log at debug and finish; nothing waits on them.
+        client.close()
 
     # -- server ------------------------------------------------------------- #
     def _ensure_started(self) -> str:
@@ -152,6 +225,8 @@ class DeobfuscatingProxy:
             if self._base is not None:
                 return self._base
             proxy = self
+            if self._client.is_closed:  # restarting after stop()
+                self._client = self._new_client()
 
             class Handler(BaseHTTPRequestHandler):
                 # HTTP/1.0 — the default — closes the socket after every
@@ -168,27 +243,38 @@ class DeobfuscatingProxy:
                     # swallow the resulting socket errors so no traceback prints.
                     try:
                         proxy._handle(self)
-                    except (BrokenPipeError, ConnectionResetError,
-                            ConnectionAbortedError, OSError):
-                        pass
+                    except OSError:  # BrokenPipe / ConnectionReset / Aborted ...
+                        self.close_connection = True
 
-            self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-            port = self._server.server_address[1]
+            server = _QuietServer(("127.0.0.1", 0), Handler)
+            server.closing = False  # type: ignore[attr-defined]
+            self._server = server
+            port = server.server_address[1]
             self._base = f"http://127.0.0.1:{port}"
-            threading.Thread(
-                target=self._server.serve_forever, daemon=True, name="anime-sh-proxy"
-            ).start()
+            # A short poll interval keeps stop() from waiting half a second.
+            self._thread = threading.Thread(
+                target=lambda: server.serve_forever(poll_interval=0.05),
+                daemon=True, name="anime-sh-proxy",
+            )
+            self._thread.start()
             log.debug("de-obfuscating proxy started at %s", self._base)
             return self._base
 
-    def _proxy_url(self, real_url: str, referer: str, kind: str | None = None) -> str:
+    def _proxy_url(
+        self, real_url: str, referer: str, kind: str | None = None, pk: str = ""
+    ) -> str:
+        base = self._base
+        if base is None:  # stopped while a request was in flight
+            raise RuntimeError("proxy stopped")
         u = base64.urlsafe_b64encode(real_url.encode()).decode()
         r = base64.urlsafe_b64encode(referer.encode()).decode()
         suffix = f"&k={kind}" if kind else ""
+        if pk:  # playlist XOR key, needed again for every child playlist
+            suffix += "&x=" + base64.urlsafe_b64encode(pk.encode()).decode()
         # Every proxied URL is built here — including the children of a
         # rewritten playlist — so carrying the token here is what makes the
         # check in _handle safe to apply to all of them.
-        return f"{self._base}/s?u={u}&r={r}{suffix}&t={self._token}"
+        return f"{base}/s?u={u}&r={r}{suffix}&t={self._token}"
 
     def _handle(self, req: BaseHTTPRequestHandler) -> None:
         try:
@@ -203,6 +289,7 @@ class DeobfuscatingProxy:
             real = base64.urlsafe_b64decode(qs["u"][0]).decode()
             referer = base64.urlsafe_b64decode(qs.get("r", [b""])[0] or "").decode()
             kind = qs.get("k", [""])[0]
+            pk = base64.urlsafe_b64decode(qs.get("x", [""])[0] or "").decode()
         except Exception:
             req.send_error(400)
             return
@@ -213,31 +300,54 @@ class DeobfuscatingProxy:
         # thing being watched, and buffering all of it before sending a byte
         # added a full segment of latency to every segment, which is what turned
         # a fast connection into a stalling one.
-        if kind not in ("sub", "pl"):
+        if kind not in ("sub", "pl", "key"):
             try:
                 if self._stream_segment(req, real, headers):
                     return
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                return  # mpv seeked or stopped; nothing to report
-            except Exception as e:
+            except OSError:  # BrokenPipe / ConnectionReset / Aborted: mpv left
+                req.close_connection = True
+                return
+            except Exception as e:  # noqa: BLE001 -- only before any byte went out
                 log.debug("streaming %s failed, falling back to buffered: %s",
                           real[:60], e)
 
         try:
             resp = self._client.get(real, headers=headers)
             body = resp.content
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             log.debug("proxy fetch failed for %s: %s", real[:60], e)
             with contextlib.suppress(OSError):
                 req.send_error(502)
+            return
+
+        # An error page is not a segment. Relaying a 403/500 HTML body as
+        # "200 video/mp2t" made mpv fail on garbage it could not explain, and
+        # (for a playlist) tried to rewrite it. Say what upstream said: its own
+        # 4xx as is, anything else that is not a success as a bad gateway.
+        if not 200 <= resp.status_code < 300:
+            status = resp.status_code if 400 <= resp.status_code < 500 else 502
+            log.debug("proxy upstream %s answered %s", real[:60], resp.status_code)
+            with contextlib.suppress(OSError):
+                req.send_error(status)
             return
 
         # Subtitles are plain text (WEBVTT/SRT): pass them through untouched with
         # a subtitle content-type — never run them through the TS de-obfuscator.
         if kind == "sub":
             self._respond(req, body, _subtitle_content_type(real))
-        elif body.lstrip()[:7] == b"#EXTM3U":
-            payload = self._rewrite_playlist(body.decode("utf-8", "replace"), real, referer)
+        elif kind == "key":  # AES-128 key: raw bytes, never touched
+            self._respond(req, body, "application/octet-stream")
+        elif kind == "pl" or body.lstrip()[:7] == b"#EXTM3U":
+            text = body.decode("utf-8", "replace")
+            if pk:
+                try:
+                    text = decode_xor_playlist(text, base64.b64decode(pk))
+                except Exception as e:
+                    log.debug("playlist XOR decode failed for %s: %s", real[:60], e)
+                    with contextlib.suppress(OSError):
+                        req.send_error(502)
+                    return
+            payload = self._rewrite_playlist(text, real, referer, pk)
             self._respond(req, payload.encode(), "application/vnd.apple.mpegurl")
         else:
             self._respond(req, strip_media_prefix(body), "video/mp2t")
@@ -288,21 +398,53 @@ class DeobfuscatingProxy:
             req.send_header("Content-Type", "video/mp2t")
             req.send_header("Content-Length", str(length))
             req.end_headers()
-            req.wfile.write(head[offset:])
-            for chunk in chunks:
-                req.wfile.write(chunk)
+            # From here the response is on the wire. Whatever happens next, no
+            # second response may follow on this socket: the old fall-through
+            # to the buffered path wrote a fresh "200" into the middle of a
+            # half-sent segment.
+            try:
+                req.wfile.write(head[offset:])
+                for chunk in chunks:
+                    req.wfile.write(chunk)
+            except OSError:
+                raise  # mpv left; the caller closes the connection
+            except Exception as e:  # noqa: BLE001 -- upstream died mid-segment
+                log.debug("segment %s broke after %d header bytes sent: %s",
+                          url[:60], len(head), e)
+                # Content-Length promised more than will arrive: closing is the
+                # only honest way to say so.
+                req.close_connection = True
             return True
 
-    def _rewrite_playlist(self, text: str, base_url: str, referer: str) -> str:
-        base = base_url.rsplit("/", 1)[0]
+    def _rewrite_playlist(self, text: str, base_url: str, referer: str, pk: str = "") -> str:
+        """Point every URI in a playlist back at the proxy.
+
+        Bare lines are variants or segments; ``URI="…"`` attributes inside tags
+        are audio/subtitle renditions (child playlists) or AES-128 keys. Child
+        playlists carry the XOR key forward so they decode too.
+        """
         out: list[str] = []
+        next_is_playlist = False
         for line in text.splitlines():
             s = line.strip()
             if s and not s.startswith("#"):
-                absolute = s if s.startswith("http") else f"{base}/{s}"
-                out.append(self._proxy_url(absolute, referer))
-            else:
-                out.append(line)
+                absolute = urljoin(base_url, s)
+                is_pl = next_is_playlist or ".m3u8" in s.split("?")[0]
+                out.append(self._proxy_url(absolute, referer, "pl" if is_pl else None, pk if is_pl else ""))
+                next_is_playlist = False
+                continue
+            if s.startswith("#EXT-X-STREAM-INF"):
+                next_is_playlist = True
+            if 'URI="' in s:
+                kind = "key" if s.startswith(("#EXT-X-KEY", "#EXT-X-SESSION-KEY")) else (
+                    None if s.startswith("#EXT-X-MAP") else "pl")
+                def _replace_uri(m: re.Match[str]) -> str:
+                    target = urljoin(base_url, m.group(1))
+                    key_extra = pk if kind == "pl" else ""
+                    return f'URI="{self._proxy_url(target, referer, kind, key_extra)}"'
+
+                line = _TAG_URI_RE.sub(_replace_uri, line)
+            out.append(line)
         return "\n".join(out) + "\n"
 
     def _respond(self, req: BaseHTTPRequestHandler, data: bytes, content_type: str) -> None:

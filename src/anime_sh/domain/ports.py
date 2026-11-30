@@ -74,6 +74,14 @@ class ProviderCapabilities(Protocol):
     subtitles: bool
 
 
+class PlaylistFetcher(Protocol):
+    """Downloads an HLS playlist's text, so playback can look inside a master
+    before handing it to the player. Raises on any failure; callers treat a
+    failure as "play the master as-is"."""
+
+    async def text(self, url: str, headers: dict[str, str]) -> str: ...
+
+
 @runtime_checkable
 class Provider(Protocol):
     """A streaming source. Knows how to find episodes, not video URLs."""

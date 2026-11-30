@@ -11,6 +11,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
+import shutil
 import sqlite3
 import time
 from pathlib import Path
@@ -145,13 +147,95 @@ def _salvage_rebuild(path: Path) -> bool:
         rebuilt.unlink(missing_ok=True)
         return False
     corrupt_keep = path.with_suffix(f".db.corrupt-{time.strftime('%Y%m%d-%H%M%S')}")
-    # Clear any stale WAL/journal sidecars so they can't reintroduce corruption.
-    for suffix in ("-wal", "-shm", "-journal"):
-        Path(str(path) + suffix).unlink(missing_ok=True)
+    # Sidecars must not pair with the rebuilt file (a stale WAL would be replayed
+    # onto it), but they are moved with the backup rather than deleted.
     path.rename(corrupt_keep)
+    _move_sidecars_aside(path, corrupt_keep)
     rebuilt.rename(path)
     log.warning("recovered corrupt database; original kept as %s", corrupt_keep.name)
     return True
+
+
+def _move_sidecars_aside(path: Path, kept: Path) -> None:
+    """Keep the corrupt file's ``-wal``/``-journal`` next to its backup.
+
+    The WAL holds the *newest* writes -- the last episodes watched, which may not
+    have been checkpointed into the main file yet. Deleting it to "start clean"
+    destroyed exactly the data a user is most likely to want back, so it is
+    renamed to ``<backup>-wal`` (the name SQLite pairs with ``<backup>``) and a
+    later manual recovery can still replay it. ``-shm`` is only a rebuildable
+    index over the WAL, so that one is simply removed.
+    """
+    for suffix in ("-wal", "-journal"):
+        side = Path(str(path) + suffix)
+        if not side.exists():
+            continue
+        target = Path(str(kept) + suffix)
+        try:
+            os.replace(side, target)
+        except OSError as e:
+            # Never fall back to deleting: a stale sidecar left in place is
+            # annoying, a lost one is not recoverable.
+            log.warning("could not set %s aside (%s); leaving it in place", side.name, e)
+    Path(str(path) + "-shm").unlink(missing_ok=True)
+
+
+def _stash_wal(path: Path) -> Path | None:
+    """Copy the ``-wal`` aside *before* SQLite touches the file.
+
+    Merely opening a database (even just to ask ``quick_check``) and closing it
+    again makes SQLite replay-or-discard the WAL and delete it. On a corrupt file
+    that means the newest writes are gone before recovery gets to decide anything,
+    so a copy is taken first and kept only if recovery actually happens.
+    """
+    wal = Path(str(path) + "-wal")
+    try:
+        if not path.exists() or not wal.exists() or wal.stat().st_size == 0:
+            return None
+        copy = Path(str(path) + "-wal.preopen")
+        shutil.copyfile(wal, copy)
+        return copy
+    except OSError as e:
+        log.debug("could not stash %s: %s", wal.name, e)
+        return None
+
+
+def _keep_stashed_wal(path: Path, stashed: Path) -> None:
+    """After a recovery, file the pre-open WAL copy beside the corrupt backup."""
+    backups = sorted(
+        p for p in path.parent.glob(path.name.replace(".db", "") + ".db.corrupt-*")
+        if not p.name.endswith(("-wal", "-journal"))
+    )
+    if not backups:
+        return
+    target = Path(str(backups[-1]) + "-wal")
+    try:
+        if target.exists():
+            stashed.unlink(missing_ok=True)  # the sidecar itself survived; keep that one
+        else:
+            os.replace(stashed, target)
+    except OSError as e:
+        log.warning("could not keep the WAL copy (%s)", e)
+
+
+async def _enable_wal(conn: aiosqlite.Connection) -> None:
+    """Switch to WAL, tolerating another process doing the same at this instant.
+
+    Converting a rollback-journal file to WAL needs an exclusive lock, and SQLite
+    does not run the busy handler for that step (it would risk a deadlock), so a
+    second process opening the brand-new database a moment after the first gets
+    "database is locked" immediately, whatever ``busy_timeout`` says. Once the
+    winner has converted the file the pragma is a no-op, so a short retry is
+    enough; a lock that outlasts it is real and is raised.
+    """
+    for attempt in range(40):
+        try:
+            await conn.execute("PRAGMA journal_mode=WAL")
+            return
+        except sqlite3.OperationalError as e:
+            if "locked" not in str(e).lower() or attempt == 39:
+                raise
+            await asyncio.sleep(0.05)
 
 
 def _statements(script: str) -> list[str]:
@@ -205,10 +289,9 @@ def _set_aside_corrupt(path: Path) -> None:
     the app starts fresh rather than crash-looping. The backup lets the data be
     recovered later."""
     try:
-        for suffix in ("-wal", "-shm", "-journal"):
-            Path(str(path) + suffix).unlink(missing_ok=True)
         kept = path.with_suffix(f".db.corrupt-{time.strftime('%Y%m%d-%H%M%S')}")
         path.rename(kept)
+        _move_sidecars_aside(path, kept)
         # Name the backup: starting blank looks like "my whole library vanished",
         # so the user needs to know their data still exists and exactly where.
         log.warning(
@@ -219,10 +302,20 @@ def _set_aside_corrupt(path: Path) -> None:
         log.error("could not set aside corrupt database: %s", e)
 
 
-class Database:
-    """A single SQLite file with WAL enabled and migrations applied on open."""
+class DatabaseCorrupt(sqlite3.DatabaseError):
+    """The file failed its integrity check and ``recover=False`` was requested."""
 
-    def __init__(self, path: Path, migrations_dir: str) -> None:
+
+class Database:
+    """A single SQLite file with WAL enabled and migrations applied on open.
+
+    With ``recover=False`` a corrupt file raises :class:`DatabaseCorrupt` instead
+    of being rebuilt/moved aside -- for diagnostics (``anime doctor``), which must
+    report the damage rather than quietly repair it and call the result healthy.
+    """
+
+    def __init__(self, path: Path, migrations_dir: str, *, recover: bool = True) -> None:
+        self.recover = recover
         self.path = path
         self._migrations_dir = _MIGRATIONS_ROOT / migrations_dir
         self._conn: aiosqlite.Connection | None = None
@@ -245,6 +338,7 @@ class Database:
 
     async def _open(self) -> aiosqlite.Connection:
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        stashed = _stash_wal(self.path) if self.recover else None
         conn = await aiosqlite.connect(self.path)
         # Self-heal a corrupt file: probe on THIS connection (a second probe
         # connection races the WAL lock on Windows → "database is locked"), and
@@ -252,6 +346,12 @@ class Database:
         # silently-corrupt DB freezes the app — writes fail on the bad pages.
         if self.path.exists() and not await _quick_check_ok(conn):
             await conn.close()
+            if not self.recover:
+                raise DatabaseCorrupt(
+                    f"{self.path.name} failed its integrity check (corrupt). "
+                    "It is rebuilt automatically the next time anime-sh opens it "
+                    "(the damaged file is kept as *.db.corrupt-<time>)"
+                )
             log.warning("database %s is corrupt; attempting recovery", self.path.name)
             try:
                 if not _salvage_rebuild(self.path):
@@ -259,9 +359,14 @@ class Database:
             except Exception as e:
                 log.error("db recovery failed: %s", e)
                 _set_aside_corrupt(self.path)
+            if stashed is not None:
+                _keep_stashed_wal(self.path, stashed)
+                stashed = None
             conn = await aiosqlite.connect(self.path)
+        if stashed is not None:
+            stashed.unlink(missing_ok=True)  # healthy: the copy is not needed
         conn.row_factory = aiosqlite.Row
-        await conn.execute("PRAGMA journal_mode=WAL")
+        await _enable_wal(conn)
         await conn.execute("PRAGMA foreign_keys=ON")
         # Wait out a busy writer instead of failing the read. SQLite allows one
         # writer at a time, and a background AniList sync writing ~70 rows would
@@ -288,19 +393,22 @@ class Database:
             await self._conn.close()
             self._conn = None
 
+    async def _applied(self, conn: aiosqlite.Connection) -> set[int]:
+        cur = await conn.execute("SELECT version FROM schema_version")
+        return {row[0] for row in await cur.fetchall()}
+
     async def _migrate(self, conn: aiosqlite.Connection) -> None:
         await conn.execute(
             "CREATE TABLE IF NOT EXISTS schema_version ("
             " version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)"
         )
-        cur = await conn.execute("SELECT version FROM schema_version")
-        applied = {row[0] for row in await cur.fetchall()}
+        await conn.commit()
+        applied = await self._applied(conn)
 
         for sql_file in sorted(self._migrations_dir.glob("*.sql")):
             version = int(sql_file.name.split("_", 1)[0])
             if version in applied:
                 continue
-            log.info("applying migration %s", sql_file.name)
             # One transaction for the whole file *and* its version row, because
             # `executescript` is not one. It commits as it goes, so a script that
             # failed partway left the earlier statements applied and the version
@@ -313,8 +421,22 @@ class Database:
             #
             # SQLite rolls DDL back like anything else, so this is all-or-nothing:
             # a migration either lands with its version row or leaves no trace.
-            await conn.execute("BEGIN")
+            #
+            # IMMEDIATE + re-check, because the `applied` set above is a snapshot:
+            # two processes starting together (the TUI and a `anime play` in
+            # another terminal, right after an upgrade) both see the migration as
+            # pending. A deferred BEGIN lets the loser through to its first ALTER
+            # *after* the winner committed -- "duplicate column name", an app that
+            # will not start. Taking the write lock first and re-reading the
+            # version table inside it makes the loser see the winner's row and
+            # skip.
+            await conn.execute("BEGIN IMMEDIATE")
             try:
+                if version in await self._applied(conn):
+                    await conn.rollback()
+                    applied.add(version)
+                    continue
+                log.info("applying migration %s", sql_file.name)
                 for statement in _statements(sql_file.read_text(encoding="utf-8")):
                     await conn.execute(statement)
                 await conn.execute(
@@ -328,6 +450,7 @@ class Database:
                 await conn.rollback()
                 raise
             await conn.commit()
+            applied.add(version)
 
     async def schema_version(self) -> int:
         conn = await self.connect()
