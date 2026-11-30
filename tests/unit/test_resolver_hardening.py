@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
 import urllib.request
 
 import pytest
@@ -101,14 +100,18 @@ def test_a_plain_fetch_is_capped_at_the_per_fetch_timeout(monkeypatch):
 
 
 def test_fetches_inside_a_budget_share_it(monkeypatch):
+    # A fake clock: real sleeps of 0.3 s against a 0.5 s budget overslept on a
+    # loaded macOS runner and spent the whole budget before the second fetch.
+    now = [1000.0]
+    monkeypatch.setattr(_syncfetch, "time", type("Clock", (), {"monotonic": staticmethod(lambda: now[0])}))
     seen: list[float] = []
     monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout: seen.append(timeout) or _Resp())
     with _syncfetch.fetch_budget(0.5):
         _syncfetch.urllib_fetch("https://x.test/a", {})
-        time.sleep(0.3)
+        now[0] += 0.3
         _syncfetch.urllib_fetch("https://x.test/b", {})
         assert seen[0] <= 0.5 and seen[1] < seen[0]
-        time.sleep(0.25)
+        now[0] += 0.25
         with pytest.raises(TimeoutError):
             _syncfetch.urllib_fetch("https://x.test/c", {})  # budget gone: no request made
     assert len(seen) == 2
