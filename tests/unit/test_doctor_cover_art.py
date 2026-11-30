@@ -175,3 +175,19 @@ def test_a_missing_pillow_is_a_failure_with_the_command_to_fix_it(monkeypatch):
     check = doctor._check_cover_art()
     assert not check.ok
     assert "anime-sh[tui]" in check.detail
+
+
+def test_without_the_tui_extra_doctor_says_so_instead_of_crashing(monkeypatch):
+    """A CLI-only install has no Textual; importing the TUI package fails.
+
+    Doctor is the command people run when something is missing, so it reports
+    the missing extra (and how to add it) rather than dying with a traceback.
+    """
+    monkeypatch.setitem(sys.modules, "anime_sh.tui", None)
+    monkeypatch.setitem(sys.modules, "anime_sh.tui.coverart", None)
+    monkeypatch.setattr(sys, "__stdout__", _Tty())
+
+    check = doctor._check_cover_art()
+
+    assert not check.ok
+    assert "anime-sh[tui]" in check.detail
