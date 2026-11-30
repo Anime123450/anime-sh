@@ -358,7 +358,12 @@ class MpvPlaybackHandle:
             if event == "property-change":
                 name, value = msg.get("name"), msg.get("data")
                 if name == "time-pos" and value is not None:
-                    position = int(value)
+                    # mpv reports this every frame (24/s measured); consumers
+                    # work in whole seconds, so only a new one is worth a wakeup.
+                    second = int(value)
+                    if second == position and progressed:
+                        continue
+                    position = second
                     progressed = progressed or position > 0
                     yield MpvEvent(position, duration, paused, eof=False)
                 elif name == "duration" and value is not None:

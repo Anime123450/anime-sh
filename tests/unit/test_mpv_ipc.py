@@ -182,6 +182,30 @@ async def test_events_follow_mpv_and_carry_its_error_text(sleeper):
         close()
 
 
+async def test_only_a_new_whole_second_wakes_the_playback_loop(sleeper):
+    """mpv reports time-pos on every frame, 24 a second measured on a real
+    stream, and each one woke the tracking loop. Everything downstream works in
+    whole seconds, so 23 of those 24 changed nothing."""
+    path = _ipc_path()
+    handle, server, close = await _handle(path, sleeper)
+    try:
+        events = handle.events()
+        for t in (10.0, 10.04, 10.5, 10.96, 11.0, 11.4, 6.2, 6.9):
+            server.say({"event": "property-change", "name": "time-pos", "data": t})
+        server.say({"event": "end-file", "reason": "quit"})
+        seen = []
+        while True:
+            ev = await asyncio.wait_for(events.__anext__(), 3)
+            seen.append(ev.position_s)
+            if ev.eof:
+                break
+        # 6 is a seek back: a new whole second, reported at once.
+        assert seen == [10, 11, 6, 6]
+    finally:
+        await handle.stop()
+        close()
+
+
 async def test_a_clean_end_of_file_has_no_error(sleeper):
     path = _ipc_path()
     handle, server, close = await _handle(path, sleeper)
