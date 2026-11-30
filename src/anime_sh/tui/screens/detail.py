@@ -1066,7 +1066,7 @@ class DetailScreen(Screen):
     def _mark_franchise_entry(self, anime: Anime) -> None:
         self._mark_franchise_entry_worker(anime)
 
-    @work(exclusive=True, group="franchise_mark")
+    @work(group="mark-write")
     async def _mark_franchise_entry_worker(self, anime: Anime) -> None:
         svc = getattr(self.app.services, "franchise", None)
         if svc and hasattr(svc, "mark_entry_watched"):
@@ -1083,7 +1083,11 @@ class DetailScreen(Screen):
     def _mark_episodes_up_to(self, num: float) -> None:
         self._mark_episodes_up_to_worker(num)
 
-    @work(exclusive=True, group="marks")
+    # Its own group, and *not* exclusive: a mark is a write, and `exclusive` in
+    # the "marks" group (shared with the read-only refresh) let any playback
+    # event's refresh cancel it mid-flight, losing the mark. Two quick writes
+    # both run for the same reason.
+    @work(group="mark-write")
     async def _mark_episodes_up_to_worker(self, num: float) -> None:
         lib = getattr(self.app.services, "library", None)
         if lib and hasattr(lib, "mark_watched"):
