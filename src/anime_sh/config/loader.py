@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import tempfile
 import tomllib
 from pathlib import Path
@@ -17,15 +18,39 @@ def config_path() -> Path:
     return config_dir() / "config.toml"
 
 
+def _decode(path: Path) -> str:
+    """The config file's text, or ``ConfigError`` when it is not UTF-8.
+
+    utf-8-sig, not utf-8: Notepad writes a BOM by default on Windows, and a BOM
+    made the whole config unreadable for anyone who edited the file with it.
+    UTF-16 is the other thing Windows editors (and ``>`` redirection in Windows
+    PowerShell 5) produce; that is not decodable as UTF-8 at all and used to
+    escape as a bare ``UnicodeDecodeError`` traceback.
+    """
+    try:
+        raw = path.read_bytes()
+    except OSError as e:
+        raise ConfigError(f"could not read config at {path}: {e}") from e
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        raise ConfigError(
+            f"config at {path} is saved as UTF-16; re-save it as UTF-8 "
+            "(Notepad: Save As > Encoding: UTF-8) or delete it to start over"
+        )
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError as e:
+        raise ConfigError(
+            f"config at {path} is not valid UTF-8 ({e.reason} at byte {e.start}); "
+            "re-save it as UTF-8"
+        ) from e
+
+
 def _read_raw(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {}
     try:
-        # utf-8-sig, not utf-8: Notepad writes a BOM by default on Windows, and a
-        # BOM made the whole config unreadable ("could not read config") for
-        # anyone who edited the file with it.
-        return tomllib.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, tomllib.TOMLDecodeError) as e:
+        return tomllib.loads(_decode(path))
+    except tomllib.TOMLDecodeError as e:
         raise ConfigError(f"could not read config at {path}: {e}") from e
 
 
@@ -62,6 +87,7 @@ def set_config_value(dotted_key: str, value: str, path: Path | None = None) -> A
     typed = _coerce(value, sub_model.model_fields[field].annotation)
     _reject_unknown_choice(dotted_key, typed)
     raw = _read_raw(path)
+    text = _decode(path) if path.exists() else ""
     raw.setdefault(section, {})[field] = typed
     # Validate against the *section's* plain model, not the whole `Config`.
     # `Config` is a BaseSettings, so building one consults the environment -- and
@@ -75,8 +101,100 @@ def set_config_value(dotted_key: str, value: str, path: Path | None = None) -> A
     except Exception as e:
         raise ConfigError(f"{dotted_key}={value!r} is invalid: {e}") from e
 
-    _write_atomic(path, _dump_toml(raw))
+    # Edit the text in place so comments, ordering and every table the user
+    # wrote (including ones this code knows nothing about) survive; rewriting the
+    # whole file from the parsed dict is what used to drop them. The result is
+    # parsed again and must equal what was intended before it replaces anything.
+    new_text = _edit_toml(text, section, field, typed) if text.strip() else _dump_toml(raw)
+    try:
+        reparsed = tomllib.loads(new_text)
+    except tomllib.TOMLDecodeError as e:
+        raise ConfigError(
+            f"could not safely edit {path} ({e}); set {dotted_key} by hand"
+        ) from e
+    if reparsed != raw:
+        raise ConfigError(
+            f"could not safely edit {path} without changing other settings; "
+            f"set {dotted_key} by hand"
+        )
+
+    _write_atomic(path, new_text)
     return typed
+
+
+_HEADER_RE = re.compile(r"^\s*\[\[?\s*([^\]]*?)\s*\]\]?\s*(#.*)?$")
+
+
+def _is_header(line: str) -> bool:
+    return bool(_HEADER_RE.match(line.rstrip("\r\n")))
+
+
+def _header_name(line: str) -> str | None:
+    m = _HEADER_RE.match(line.rstrip("\r\n"))
+    if not m:
+        return None
+    name = m.group(1).strip()
+    return name[1:-1] if len(name) >= 2 and name[0] == name[-1] and name[0] in "\"'" else name
+
+
+def _eol(text: str) -> str:
+    return "\r\n" if "\r\n" in text else "\n"
+
+
+def _edit_toml(text: str, section: str, field: str, value: Any) -> str:
+    """Set ``[section] field = value`` in ``text``, touching nothing else.
+
+    Replaces the existing assignment (keeping a trailing comment), or adds the
+    key under the section header, or appends a new ``[section]`` table. The
+    caller re-parses the result, so anything this mis-handles is caught rather
+    than written.
+    """
+    eol = _eol(text)
+    lines = text.splitlines(keepends=True)
+    key_re = re.compile(rf"""^\s*(?:{re.escape(field)}|"{re.escape(field)}"|'{re.escape(field)}')\s*=""")
+    start = next(
+        (i for i, ln in enumerate(lines) if _header_name(ln) == section), None
+    )
+    if start is None:
+        sep = "" if not text or text.endswith(("\n", "\r")) else eol
+        gap = eol if text.strip() else ""
+        return f"{text}{sep}{gap}[{section}]{eol}{field} = {_fmt(value)}{eol}"
+
+    end = next((i for i in range(start + 1, len(lines)) if _is_header(lines[i])), len(lines))
+    for i in range(start + 1, end):
+        if not key_re.match(lines[i]):
+            continue
+        # The value may span lines (arrays); find the shortest span that parses.
+        for j in range(i, min(end, i + 200)):
+            chunk = "".join(lines[i : j + 1])
+            try:
+                old = tomllib.loads(chunk)
+            except tomllib.TOMLDecodeError:
+                continue
+            comment = _trailing_comment(lines[j], old)
+            tail = lines[j][len(lines[j].rstrip("\r\n")):] or eol
+            indent = lines[i][: len(lines[i]) - len(lines[i].lstrip())]
+            new = f"{indent}{field} = {_fmt(value)}{comment}{tail}"
+            return "".join(lines[:i]) + new + "".join(lines[j + 1 :])
+        break
+    new = f"{field} = {_fmt(value)}{eol}"
+    if not lines[start].endswith(("\n", "\r")):
+        lines[start] += eol
+    lines.insert(start + 1, new)
+    return "".join(lines)
+
+
+def _trailing_comment(line: str, parsed: dict[str, Any]) -> str:
+    """The ``  # comment`` at the end of an assignment line, or ''."""
+    body = line.rstrip("\r\n")
+    for idx in (m.start() for m in re.finditer("#", body)):
+        try:
+            if tomllib.loads(body[:idx]) == parsed:
+                gap = body[:idx][len(body[:idx].rstrip()):]
+                return (gap or " ") + body[idx:]
+        except tomllib.TOMLDecodeError:
+            continue
+    return ""
 
 
 def _write_atomic(path: Path, text: str) -> None:
@@ -179,5 +297,12 @@ def _fmt(val: Any) -> str:
         return repr(val)
     if isinstance(val, (list, tuple)):
         return "[" + ", ".join(_fmt(v) for v in val) + "]"
-    escaped = str(val).replace("\\", "\\\\").replace('"', '\\"')
+    escaped = (
+        str(val)
+        .replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    )
     return f'"{escaped}"'
