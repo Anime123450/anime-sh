@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 from textual.widgets import Label, ListView, Static
 
+from anime_sh.domain.events import PlaybackEvent
 from anime_sh.domain.models import (
     Anime,
     AnimeId,
@@ -563,7 +564,7 @@ async def test_marks_refresh_live_on_playback_event():
         # Episode 2 completes during auto-next → a playback event fires.
         library.progress.append(
             WatchProgress(AnimeId(anilist=1), 2.0, 1400, 1400, now, completed=True))
-        app._on_playback_event("Next episode: 3/3")
+        app._on_playback_event(PlaybackEvent("Next episode: 3/3", "next_episode", 3))
         await pilot.pause()
         await app.workers.wait_for_complete()
         await pilot.pause()
@@ -592,14 +593,17 @@ async def test_resume_pin_advances_after_you_finish_it():
         await pilot.pause()
         episodes = detail.query_one("#episodes", ListView)
         assert episodes.index == 1  # cursor on the pinned resume episode (ep 2)
-        # Finish episode 2 → a playback event fires; cursor rolls on to ep 3.
+        # Finish episode 2 → a playback event fires; the action line rolls on to ep 3.
         library.progress.append(
             WatchProgress(AnimeId(anilist=1), 2.0, 1400, 1400, now, completed=True))
-        app._on_playback_event("Next episode: 3/5")
+        app._on_playback_event(PlaybackEvent("Next episode: 3/5", "next_episode", 3))
         await pilot.pause()
         await app.workers.wait_for_complete()
         await pilot.pause()
-        assert episodes.index == 2  # advanced to ep 3
+        # The call to action rolls on to ep 3, but the cursor stays on the
+        # episode you chose while playback is running (TUI-02); it moves on
+        # when the run ends and the list is repainted for good.
+        assert episodes.index == 1
         assert "play episode 3" in str(
             detail.query_one("#detail-action").render()).lower()
 

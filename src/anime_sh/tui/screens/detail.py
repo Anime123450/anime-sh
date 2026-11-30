@@ -700,7 +700,8 @@ class DetailScreen(Screen):
         try:
             await self._load_marks()
             if self._numbers:
-                await self._render_episodes(self._numbers, available=self._available)
+                await self._render_episodes(
+                    self._numbers, available=self._available, keep_cursor=True)
         except Exception:
             return  # a refresh that fails leaves the marks as they were
         try:
@@ -740,9 +741,29 @@ class DetailScreen(Screen):
             return "not aired yet"
         return "not on this source — press s to pick another"
 
+    def _cursor_episode(self) -> float | None:
+        """The episode the cursor is on right now, or None."""
+        try:
+            lv = self.query_one("#episodes", EpisodeGrid)
+        except Exception:
+            return None
+        idx = lv.index
+        if idx is None or not 0 <= idx < len(self._numbers):
+            return None
+        return self._numbers[idx]
+
     async def _render_episodes(
-        self, numbers: list[float], available: set[float] | None = None
+        self, numbers: list[float], available: set[float] | None = None,
+        *, keep_cursor: bool = False,
     ) -> None:
+        """Repaint the episode list.
+
+        ``keep_cursor`` leaves the cursor on the episode it is on instead of
+        moving it to the next one to watch. Repaints that happen *during*
+        playback use it: the cursor is the episode you chose, and an auto-next
+        or a progress tick must not yank it away while you are still looking.
+        """
+        kept = self._cursor_episode() if keep_cursor else None
         self._numbers = numbers
         self._available = available
         watched_through = getattr(self, "_watched_through", 0)
@@ -799,7 +820,7 @@ class DetailScreen(Screen):
             avail = is_avail(number)
             is_watched = number <= watched_through
             pct = partial.get(number)
-            if number == next_number:
+            if number == (kept if kept in numbers else next_number):
                 select_index = i
             items.append(
                 EpisodeItem(
