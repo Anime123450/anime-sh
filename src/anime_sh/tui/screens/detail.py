@@ -1068,17 +1068,30 @@ class DetailScreen(Screen):
 
     @work(group="mark-write")
     async def _mark_franchise_entry_worker(self, anime: Anime) -> None:
+        name = anime.title.preferred
         svc = getattr(self.app.services, "franchise", None)
-        if svc and hasattr(svc, "mark_entry_watched"):
-            try:
-                await svc.mark_entry_watched(anime)
-            except Exception as e:
-                self.notify(f"Could not mark entry watched: {e}", severity="error")
-                return
-        self.notify(f"Marked {anime.title.preferred} as watched")
-        self._load_franchise()
-        if anime.id == self.anime.id:
-            self.refresh_marks()
+        if svc is None or not hasattr(svc, "mark_entry_watched"):
+            # Used to fall through to the success toast with nothing saved.
+            self.notify(f"Nothing was saved: marking {name} watched isn't available here.",
+                        severity="warning")
+            return
+        try:
+            count = await svc.mark_entry_watched(anime)
+        except Exception as e:
+            log.warning("mark entry watched failed for %s: %s", name, e)
+            self.notify(f"Could not mark entry watched: {e}", severity="error")
+            return
+        if isinstance(count, int) and count < 1:
+            self.notify(f"Nothing was saved: {name} has no episodes to mark.",
+                        severity="warning")
+            return
+        self.notify(f"Marked {name} as watched")
+        try:
+            self._load_franchise()
+            if anime.id == self.anime.id:
+                self.refresh_marks()
+        except Exception as e:  # saved already; a repaint hiccup is not a failure
+            log.debug("repaint after franchise mark failed: %s", e)
 
     def _mark_episodes_up_to(self, num: float) -> None:
         self._mark_episodes_up_to_worker(num)
@@ -1090,17 +1103,29 @@ class DetailScreen(Screen):
     @work(group="mark-write")
     async def _mark_episodes_up_to_worker(self, num: float) -> None:
         lib = getattr(self.app.services, "library", None)
-        if lib and hasattr(lib, "mark_watched"):
-            try:
-                await lib.mark_watched(self.anime, num)
-            except Exception as e:
-                self.notify(f"Could not mark episode: {e}", severity="error")
-                return
+        if lib is None or not hasattr(lib, "mark_watched"):
+            # Used to fall through to the success toast with nothing saved.
+            self.notify("Nothing was saved: the watch library isn't available.",
+                        severity="warning")
+            return
+        try:
+            marked = await lib.mark_watched(self.anime, num)
+        except Exception as e:
+            log.warning("mark watched failed for episode %s: %s", num, e)
+            self.notify(f"Could not mark episode: {e}", severity="error")
+            return
+        if isinstance(marked, (list, tuple, set)) and not marked:
+            self.notify(f"Nothing was saved: Episode {num:g} couldn't be marked.",
+                        severity="warning")
+            return
         self.notify(f"Marked up to Episode {num:g} as watched")
-        await self._load_marks()
-        self._refresh_header()
-        if self._numbers:
-            await self._render_episodes(self._numbers, available=self._available)
+        try:
+            await self._load_marks()
+            self._refresh_header()
+            if self._numbers:
+                await self._render_episodes(self._numbers, available=self._available)
+        except Exception as e:  # saved already; a repaint hiccup is not a failure
+            log.debug("repaint after mark failed: %s", e)
 
     def _play(self, number: float) -> None:
         """Start playing ``number`` -- unless an episode is already starting.
