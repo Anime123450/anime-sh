@@ -23,7 +23,7 @@ from textual.containers import Container, Horizontal, Vertical, VerticalScroll
 from textual.screen import Screen
 from textual.widgets import Label, ListView, Static
 
-from ...domain.errors import NoStreamsFound, PlayerUnavailable
+from ...domain.errors import NoDubAvailable, NoStreamsFound, PlayerUnavailable
 from ...domain.models import Anime, Audio
 from ..coverart import (
     fetch_cover,
@@ -39,9 +39,10 @@ from ..format import (
     next_episode_line,
     progress_bar,
 )
-from ..shell import ActionBar, TopBar, spaced
 from ..franchise_panel import FranchiseItem, FranchisePanel
+from ..guard import guarded
 from ..rows import _lit
+from ..shell import ActionBar, TopBar, spaced
 from ..widgets import EpisodeGrid, EpisodeItem
 from .confirm import ConfirmScreen
 from .sources import SourceChoice, SourcesScreen
@@ -85,6 +86,28 @@ def series_line(watched: int, total: int | None, ep_minutes: int | None = None) 
         tail += f" · ~{_human_duration(left * ep_minutes)}"
     return (f"{progress_bar(watched / total, 10, color='$primary')}  "
             f"[b]{watched} of {total} watched[/b] [dim]· {tail}[/dim]")
+
+
+#: How long a failed-playback toast stays: long enough to read what was tried.
+_FAILURE_TOAST_S = 15
+
+#: Always shown with a playback failure, so the way forward is never a guess.
+_RETRY_HINT = "s pick source · Enter retry"
+
+
+def failure_text(number: float, error: NoStreamsFound) -> str:
+    """The toast for an episode that would not play: why, what was tried, and
+    what to press. Plain text (the app's ``notify`` does not parse markup).
+
+    The service's own message already names the show and, for an exhausted
+    walk, what was tried; the attempt summary is added only when it is not
+    already there, so nothing is said twice.
+    """
+    text = str(error).strip() or "nothing played"
+    tried = error.summary()
+    if tried and tried not in text:
+        text += f"\nTried: {tried}"
+    return f"Episode {number:g}: {text}\n{_RETRY_HINT}"
 
 
 class DetailScreen(Screen):
@@ -186,6 +209,15 @@ class DetailScreen(Screen):
         self.audio = audio  # local fallback; None means app playback preference
         self._numbers: list[float] = []
         self._available: set[float] | None = None
+        #: The episode a play worker is resolving/playing right now (TUI-07).
+        self._playing: float | None = None
+        # What we know about the sources, which the list alone cannot say:
+        #   checking   nobody has answered yet
+        #   listed     at least one source lists episodes (``_available``)
+        #   empty      the sources answered and list none
+        #   failed     the check itself blew up
+        #   unreleased nothing has aired, so there was nothing to ask
+        self._avail_state = "checking"
         # _render_episodes is called from several worker groups (episodes, play,
         # marks); serialize them so a clear+append from one can't interleave with
         # another and double the list (seen after a series auto-completes).
@@ -242,7 +274,14 @@ class DetailScreen(Screen):
         if self._numbers:
             self._relayout_episodes()
 
-    @work(exclusive=True, group="episodes")
+    # Its own group. It used to share "episodes" with `_populate_episodes`, and
+    # an exclusive group cancels the worker already in it: resizing the window
+    # (or pressing v) while the sources were still answering killed the
+    # populate, so the list stayed at AniList's planned count with every
+    # episode looking playable. Renders already serialise on `_render_lock`
+    # and a newer one supersedes an older, so the two can safely overlap.
+    @work(exclusive=True, group="relayout")
+    @guarded("Couldn't re-lay the episode list")
     async def _relayout_episodes(self) -> None:
         await self._render_episodes(self._numbers, available=self._available)
 
@@ -410,6 +449,7 @@ class DetailScreen(Screen):
         self._load_franchise_worker()
 
     @work(exclusive=True, group="franchise")
+    @guarded("Couldn't load the franchise")
     async def _load_franchise_worker(self) -> None:
         svc = getattr(self.app.services, "franchise", None)
         if not svc or not hasattr(svc, "build"):
@@ -459,6 +499,7 @@ class DetailScreen(Screen):
                             ("o", "order"), ("v", "layout")))
 
     @work(exclusive=True, group="cover")
+    @guarded("decoration", toast=False)
     async def _load_cover(self) -> None:
         # Cover art is pure decoration: fetch + render off the main path, and
         # never surface a failure (no Pillow, offline, odd image → just skip).
@@ -564,6 +605,7 @@ class DetailScreen(Screen):
             self._remount_cover()
 
     @work(exclusive=True, group="cover")
+    @guarded("decoration", toast=False)
     async def _remount_cover(self) -> None:
         await self._mount_cover()
 
@@ -581,6 +623,8 @@ class DetailScreen(Screen):
         #   1. instant render from AniList's planned count (+ watched marks)
         #   2. enrich to full, fresh metadata (synopsis / airing / studio / score)
         #   3. refine to what the provider actually has, with air countdowns
+        self._avail_state = "checking"
+        self._refresh_subtitle(None)
         await self._load_marks()
         count = self.anime.episode_count or 0
         await self._render_episodes([float(n) for n in range(1, count + 1)] or [1.0])
@@ -595,7 +639,11 @@ class DetailScreen(Screen):
         # their match is the previous season, which is how Slime 4th Season
         # Part 3 (2027) listed 24 playable episodes.
         released = self.anime.has_released()
-        available = await self._available_episodes() if released else []
+        if released:
+            available = await self._available_episodes()
+        else:
+            self._avail_state = "unreleased"
+            available = []
         planned = self.anime.episode_count or 0
         numbers = sorted({float(n) for n in range(1, planned + 1)}
                          | set(available or []) | self._upcoming_numbers(planned))
@@ -604,6 +652,12 @@ class DetailScreen(Screen):
             available=set(available) if available or not released else None,
         )
         self._refresh_subtitle(available)
+        if self._avail_state == "failed":
+            self.notify(
+                "Couldn't check which episodes the sources have. "
+                "Enter still tries; s picks a source.",
+                severity="warning", timeout=8,
+            )
 
     def _upcoming_numbers(self, planned: int) -> set[float]:
         """Episodes still to air that belong on the list.
@@ -634,14 +688,23 @@ class DetailScreen(Screen):
             return None
 
     async def _available_episodes(self) -> list[float] | None:
+        """Episodes the source(s) list; None when the check itself failed.
+
+        Sets ``_avail_state`` so "failed" and "listed nothing" (both used to
+        look like "everything is fine") are told apart.
+        """
         try:
-            return await self.app.services.playback.available_episodes(
+            found = await self.app.services.playback.available_episodes(
                 self.anime,
                 audio=self.audio or getattr(self.app, "audio", Audio.SUB),
                 source=self.source,
             )
-        except Exception:
+        except Exception as e:
+            log.debug("availability check failed: %s", e)
+            self._avail_state = "failed"
             return None
+        self._avail_state = "listed" if found else "empty"
+        return found
 
     async def _load_marks(self) -> None:
         """Compute the watch state from the library.
@@ -674,11 +737,13 @@ class DetailScreen(Screen):
         self._refresh_marks_worker()
 
     @work(exclusive=True, group="marks")
+    @guarded("Couldn't refresh the watched marks")
     async def _refresh_marks_worker(self) -> None:
         try:
             await self._load_marks()
             if self._numbers:
-                await self._render_episodes(self._numbers, available=self._available)
+                await self._render_episodes(
+                    self._numbers, available=self._available, keep_cursor=True)
         except Exception:
             return  # a refresh that fails leaves the marks as they were
         try:
@@ -718,9 +783,29 @@ class DetailScreen(Screen):
             return "not aired yet"
         return "not on this source — press s to pick another"
 
+    def _cursor_episode(self) -> float | None:
+        """The episode the cursor is on right now, or None."""
+        try:
+            lv = self.query_one("#episodes", EpisodeGrid)
+        except Exception:
+            return None
+        idx = lv.index
+        if idx is None or not 0 <= idx < len(self._numbers):
+            return None
+        return self._numbers[idx]
+
     async def _render_episodes(
-        self, numbers: list[float], available: set[float] | None = None
+        self, numbers: list[float], available: set[float] | None = None,
+        *, keep_cursor: bool = False,
     ) -> None:
+        """Repaint the episode list.
+
+        ``keep_cursor`` leaves the cursor on the episode it is on instead of
+        moving it to the next one to watch. Repaints that happen *during*
+        playback use it: the cursor is the episode you chose, and an auto-next
+        or a progress tick must not yank it away while you are still looking.
+        """
+        kept = self._cursor_episode() if keep_cursor else None
         self._numbers = numbers
         self._available = available
         watched_through = getattr(self, "_watched_through", 0)
@@ -777,7 +862,7 @@ class DetailScreen(Screen):
             avail = is_avail(number)
             is_watched = number <= watched_through
             pct = partial.get(number)
-            if number == next_number:
+            if number == (kept if kept in numbers else next_number):
                 select_index = i
             items.append(
                 EpisodeItem(
@@ -872,15 +957,24 @@ class DetailScreen(Screen):
             pass
 
     def _refresh_subtitle(self, available: list[float] | None) -> None:
-        if available:
+        state = self._avail_state
+        if state == "listed" and available:
             src = f" · {self.source.provider}" if self.source else ""
             planned = self.anime.episode_count
             of = f"/{planned}" if planned else ""
             self.sub_title = f"{len(available)}{of} episodes available{src}"
-            # The bar is painted once on mount, before any source has answered,
-            # so without this it kept saying "12 episodes planned" long after it
-            # knew how many were actually there.
-            self._paint_shell()
+        elif state == "checking":
+            self.sub_title = "checking sources…"
+        elif state == "empty":
+            self.sub_title = "no source lists episodes yet · Enter tries anyway"
+        elif state == "failed":
+            self.sub_title = "couldn't check the sources · Enter tries anyway"
+        else:
+            return
+        # The bar is painted once on mount, before any source has answered, so
+        # without this it kept saying "12 episodes planned" long after it knew
+        # how many were actually there.
+        self._paint_shell()
 
     def _refresh_header(self) -> None:
         try:
@@ -893,14 +987,31 @@ class DetailScreen(Screen):
         item = event.item
         if isinstance(item, EpisodeItem):
             if not item.available:
+                if not self._aired_but_unlisted(item.number):
+                    self.notify(
+                        f"Episode {item.number:g} isn't available yet.",
+                        severity="warning",
+                    )
+                    return
+                # It has aired; the source just doesn't list it. Lists lag (and
+                # the walk tries every provider, not only this one), so say so
+                # and try rather than refuse an episode that may well play.
                 self.notify(
-                    f"Episode {item.number:g} isn't available yet.",
-                    severity="warning",
+                    f"Episode {item.number:g} isn't listed by "
+                    f"{self.source.provider if self.source else 'the sources'}"
+                    " — trying anyway…",
+                    severity="warning", timeout=4,
                 )
-                return
             self._play(item.number)
         elif isinstance(item, FranchiseItem):
             self.app.push_screen(DetailScreen(item.entry.anime))
+
+    def _aired_but_unlisted(self, number: float) -> bool:
+        """An episode that is out but absent from the source's list (TUI-11)."""
+        if not self.anime.has_released() or episode_air_label(self.anime, number):
+            return False
+        through = self.anime.aired_through()
+        return through is None or number <= through
 
     def action_mark_watched(self) -> None:
         try:
@@ -961,40 +1072,100 @@ class DetailScreen(Screen):
     def _mark_franchise_entry(self, anime: Anime) -> None:
         self._mark_franchise_entry_worker(anime)
 
-    @work(exclusive=True, group="franchise_mark")
+    @work(group="mark-write")
+    @guarded("Couldn't mark entry watched")
     async def _mark_franchise_entry_worker(self, anime: Anime) -> None:
+        name = anime.title.preferred
         svc = getattr(self.app.services, "franchise", None)
-        if svc and hasattr(svc, "mark_entry_watched"):
-            try:
-                await svc.mark_entry_watched(anime)
-            except Exception as e:
-                self.notify(f"Could not mark entry watched: {e}", severity="error")
-                return
-        self.notify(f"Marked {anime.title.preferred} as watched")
-        self._load_franchise()
-        if anime.id == self.anime.id:
-            self.refresh_marks()
+        if svc is None or not hasattr(svc, "mark_entry_watched"):
+            # Used to fall through to the success toast with nothing saved.
+            self.notify(f"Nothing was saved: marking {name} watched isn't available here.",
+                        severity="warning")
+            return
+        try:
+            count = await svc.mark_entry_watched(anime)
+        except Exception as e:
+            log.warning("mark entry watched failed for %s: %s", name, e)
+            self.notify(f"Could not mark entry watched: {e}", severity="error")
+            return
+        if isinstance(count, int) and count < 1:
+            self.notify(f"Nothing was saved: {name} has no episodes to mark.",
+                        severity="warning")
+            return
+        self.notify(f"Marked {name} as watched")
+        try:
+            self._load_franchise()
+            if anime.id == self.anime.id:
+                self.refresh_marks()
+        except Exception as e:  # saved already; a repaint hiccup is not a failure
+            log.debug("repaint after franchise mark failed: %s", e)
 
     def _mark_episodes_up_to(self, num: float) -> None:
         self._mark_episodes_up_to_worker(num)
 
-    @work(exclusive=True, group="marks")
+    # Its own group, and *not* exclusive: a mark is a write, and `exclusive` in
+    # the "marks" group (shared with the read-only refresh) let any playback
+    # event's refresh cancel it mid-flight, losing the mark. Two quick writes
+    # both run for the same reason.
+    @work(group="mark-write")
+    @guarded("Couldn't mark episode")
     async def _mark_episodes_up_to_worker(self, num: float) -> None:
         lib = getattr(self.app.services, "library", None)
-        if lib and hasattr(lib, "mark_watched"):
-            try:
-                await lib.mark_watched(self.anime, num)
-            except Exception as e:
-                self.notify(f"Could not mark episode: {e}", severity="error")
-                return
+        if lib is None or not hasattr(lib, "mark_watched"):
+            # Used to fall through to the success toast with nothing saved.
+            self.notify("Nothing was saved: the watch library isn't available.",
+                        severity="warning")
+            return
+        try:
+            marked = await lib.mark_watched(self.anime, num)
+        except Exception as e:
+            log.warning("mark watched failed for episode %s: %s", num, e)
+            self.notify(f"Could not mark episode: {e}", severity="error")
+            return
+        if isinstance(marked, (list, tuple, set)) and not marked:
+            self.notify(f"Nothing was saved: Episode {num:g} couldn't be marked.",
+                        severity="warning")
+            return
         self.notify(f"Marked up to Episode {num:g} as watched")
-        await self._load_marks()
-        self._refresh_header()
-        if self._numbers:
-            await self._render_episodes(self._numbers, available=self._available)
+        try:
+            await self._load_marks()
+            self._refresh_header()
+            if self._numbers:
+                await self._render_episodes(self._numbers, available=self._available)
+        except Exception as e:  # saved already; a repaint hiccup is not a failure
+            log.debug("repaint after mark failed: %s", e)
 
-    @work(exclusive=True, group="play")
-    async def _play(self, number: float) -> None:
+    def _play(self, number: float) -> None:
+        """Start playing ``number`` -- unless an episode is already starting.
+
+        The worker used to be ``exclusive``, so a second Enter while the first
+        was still resolving silently cancelled it and began again: a user
+        hammering Enter on a slow provider never got anywhere, and was never
+        told why. Now the second press says so and leaves the first alone.
+        """
+        busy = self._playing
+        if busy is not None:
+            same = busy == number
+            self.notify(
+                f"Episode {busy:g} is already starting — hang on."
+                if same else
+                f"Episode {busy:g} is still starting; wait for it before "
+                f"starting Episode {number:g}.",
+                severity="warning", timeout=4,
+            )
+            return
+        self._playing = number
+        self._play_worker(number)
+
+    @work(group="play")
+    @guarded("Playback error")
+    async def _play_worker(self, number: float) -> None:
+        try:
+            await self._play_episode(number)
+        finally:
+            self._playing = None
+
+    async def _play_episode(self, number: float) -> None:
         total = self.anime.episode_count
         label = f"{number:g}/{total}" if total else f"{number:g}"
         self.notify(f"Resolving Episode {label}…", timeout=4)
@@ -1007,14 +1178,14 @@ class DetailScreen(Screen):
                 source=self.source,
             )
         except NoStreamsFound as e:
-            # The service distinguishes "this source doesn't list the episode"
-            # from "it listed it but nothing would play" — surface that instead
-            # of flattening both into a generic miss, which hides the real cause.
-            hint = " Press s to pick another source." if self.source else ""
-            self.notify(f"Episode {number:g}: {e}{hint}", severity="error")
-            if self._effective_audio() is Audio.DUB and self.source is None:
-                # No dub anywhere. The picker is where "Switch to Sub for this
-                # title only" lives, so open it rather than leave a dead end.
+            self.notify(
+                failure_text(number, e), severity="error",
+                timeout=_FAILURE_TOAST_S,
+            )
+            # Only "no dub anywhere" is solved by the picker (it is where
+            # "Switch to Sub for this title only" lives). Every other failure
+            # leaves you here with the hint, so Enter retries.
+            if isinstance(e, NoDubAvailable) and self.source is None:
                 self.action_pick_source()
         except PlayerUnavailable as e:
             if "vlc" in str(e).lower():
@@ -1063,7 +1234,10 @@ class DetailScreen(Screen):
         everything as it was.
         """
         self.app.push_screen(
-            SourcesScreen(self.anime, audio=self._effective_audio(), pick=True),
+            SourcesScreen(
+                self.anime, audio=self._effective_audio(), pick=True,
+                episode=self._cursor_episode(),
+            ),
             self._source_chosen,
         )
 
@@ -1085,6 +1259,7 @@ class DetailScreen(Screen):
         self._open_next_season()
 
     @work(exclusive=True, group="sequel")
+    @guarded("Couldn't open the next season")
     async def _open_next_season(self) -> None:
         try:
             sequel = await self.app.services.metadata.sequel(self.anime.id)

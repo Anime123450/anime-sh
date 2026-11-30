@@ -84,6 +84,7 @@ filemoon = "anime_sh.resolvers.filemoon:FilemoonResolver"
 streamwish = "anime_sh.resolvers.streamwish:StreamwishResolver"
 animegg = "anime_sh.resolvers.animegg:AnimeggResolver"
 blogger = "anime_sh.resolvers.blogger:BloggerResolver"
+megavid = "anime_sh.resolvers.megavid:MegavidResolver"
 generic = "anime_sh.resolvers.generic:GenericStreamResolver"
 
 [build-system]

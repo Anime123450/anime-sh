@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 from textual.widgets import Label, ListView, Static
 
+from anime_sh.domain.events import PlaybackEvent
 from anime_sh.domain.models import (
     Anime,
     AnimeId,
@@ -563,7 +564,7 @@ async def test_marks_refresh_live_on_playback_event():
         # Episode 2 completes during auto-next → a playback event fires.
         library.progress.append(
             WatchProgress(AnimeId(anilist=1), 2.0, 1400, 1400, now, completed=True))
-        app._on_playback_event("Next episode: 3/3")
+        app._on_playback_event(PlaybackEvent("Next episode: 3/3", "next_episode", 3))
         await pilot.pause()
         await app.workers.wait_for_complete()
         await pilot.pause()
@@ -592,14 +593,17 @@ async def test_resume_pin_advances_after_you_finish_it():
         await pilot.pause()
         episodes = detail.query_one("#episodes", ListView)
         assert episodes.index == 1  # cursor on the pinned resume episode (ep 2)
-        # Finish episode 2 → a playback event fires; cursor rolls on to ep 3.
+        # Finish episode 2 → a playback event fires; the action line rolls on to ep 3.
         library.progress.append(
             WatchProgress(AnimeId(anilist=1), 2.0, 1400, 1400, now, completed=True))
-        app._on_playback_event("Next episode: 3/5")
+        app._on_playback_event(PlaybackEvent("Next episode: 3/5", "next_episode", 3))
         await pilot.pause()
         await app.workers.wait_for_complete()
         await pilot.pause()
-        assert episodes.index == 2  # advanced to ep 3
+        # The call to action rolls on to ep 3, but the cursor stays on the
+        # episode you chose while playback is running (TUI-02); it moves on
+        # when the run ends and the list is repainted for good.
+        assert episodes.index == 1
         assert "play episode 3" in str(
             detail.query_one("#detail-action").render()).lower()
 
@@ -624,9 +628,11 @@ async def test_episode_list_not_doubled_by_concurrent_renders():
         assert len(detail.query_one("#episodes", ListView)) == 3  # not 15
 
 
-async def test_unavailable_episodes_stay_listed_but_inert():
-    # Planned 3 eps, only 1-2 available: the full season stays visible, the
-    # missing one is marked unavailable and selecting it does NOT play.
+async def test_unlisted_episodes_stay_listed_and_are_tried_anyway():
+    # Planned 3 eps, only 1-2 listed: the full season stays visible and the
+    # missing one is marked unavailable. It has aired, though, so Enter tries
+    # it (TUI-11) instead of refusing; truly unaired ones stay inert (see
+    # test_availability).
     app, playback = _make_app()
     playback.available = [1.0, 2.0]
     async with app.run_test() as pilot:
@@ -647,7 +653,7 @@ async def test_unavailable_episodes_stay_listed_but_inert():
         await pilot.pause()
         await app.workers.wait_for_complete()
         await pilot.pause()
-        assert playback.played == []  # inert, only a toast
+        assert playback.played == [(1, 3.0)]  # aired, just unlisted: tried
 
 
 async def test_home_survives_a_failing_library():

@@ -18,11 +18,64 @@ the detail screen simply omits the art and never breaks.
 from __future__ import annotations
 
 import logging
+from collections import OrderedDict
 from contextlib import contextmanager
 
 from rich.text import Text
 
 log = logging.getLogger(__name__)
+
+
+class BoundedCache:
+    """A small least-recently-used mapping.
+
+    The in-memory cover caches used to be plain dicts: ``_covers`` and
+    ``_banners`` on the home screen grew by one entry (a poster's bytes) for
+    every show the session ever browsed, and the render caches evicted
+    oldest-*inserted* rather than least-recently-*used*, so the poster you kept
+    returning to was the first to go.
+    """
+
+    __slots__ = ("_d", "maxsize")
+
+    def __init__(self, maxsize: int = 256) -> None:
+        self._d: OrderedDict = OrderedDict()
+        self.maxsize = maxsize
+
+    def __contains__(self, key) -> bool:
+        return key in self._d
+
+    def __len__(self) -> int:
+        return len(self._d)
+
+    def __getitem__(self, key):
+        value = self._d[key]
+        self._d.move_to_end(key)
+        return value
+
+    def get(self, key, default=None):
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+    def __setitem__(self, key, value) -> None:
+        self._d[key] = value
+        self._d.move_to_end(key)
+        while len(self._d) > self.maxsize:
+            self._d.popitem(last=False)
+
+    def pop(self, key, *default):
+        return self._d.pop(key, *default)
+
+    def clear(self) -> None:
+        self._d.clear()
+
+
+#: Seconds to leave a cover alone after a *transient* failure (timeout, network
+#: error, 5xx) before asking again. Not forever: that was how one dropped
+#: connection at launch left a poster blank until the app restarted.
+COVER_RETRY_S = 30.0
 
 
 def _graphics_disabled() -> bool:
@@ -434,7 +487,7 @@ def graphics_cover_widget(data: bytes, width_cells: int):
         return None
 
 
-_BANNER_CACHE: dict = {}
+_BANNER_CACHE = BoundedCache(32)
 
 
 #: The share of the banner's width, from the left, that eases in from the
@@ -549,8 +602,6 @@ def faded_banner(data: bytes, cols: int, rows: int,
         out = buf.getvalue()
     except Exception as e:
         log.debug("banner render failed: %r", e)
-    if len(_BANNER_CACHE) >= 32:
-        _BANNER_CACHE.pop(next(iter(_BANNER_CACHE)))
     _BANNER_CACHE[key] = out
     return out
 
@@ -620,11 +671,24 @@ def _store_cover(url: str, data: bytes) -> None:
         pass  # a cover that fails to cache still renders this run
 
 
+#: URLs the server said it has no image for (404/410/empty). Only these are
+#: "missing"; a timeout or a 5xx says nothing about the image.
+_KNOWN_MISSING = BoundedCache(256)
+
+
+def cover_known_missing(url: str) -> bool:
+    """Whether the last fetch of ``url`` got a real "no such image" answer, as
+    opposed to failing for a reason that may pass (offline, timeout, 5xx)."""
+    return url in _KNOWN_MISSING
+
+
 async def fetch_cover(url: str) -> bytes | None:
     """Cover bytes, from disk if they are there and the network if not.
 
     Returns None on any failure (offline, 404, …). Never raises: a cover is
-    decoration, and the screen it belongs to has to come up without it.
+    decoration, and the screen it belongs to has to come up without it. Ask
+    :func:`cover_known_missing` afterwards to tell a real 404 from a failure
+    worth retrying.
     """
     if (hit := cached_cover(url)) is not None:
         return hit
@@ -635,7 +699,11 @@ async def fetch_cover(url: str) -> bytes | None:
             resp = await client.get(url)
             if resp.status_code == 200 and resp.content:
                 _store_cover(url, resp.content)
+                _KNOWN_MISSING.pop(url, None)
                 return resp.content
+            if resp.status_code in (404, 410) or (
+                    resp.status_code == 200 and not resp.content):
+                _KNOWN_MISSING[url] = True
     except Exception as e:
         # The URL may contain sensitive query parameters; log the failure class,
         # not the request URL or the exception's rendered request details.
@@ -731,8 +799,8 @@ def _best_cell(cell: list[tuple[int, int, int]]) -> tuple[str, tuple, tuple]:
 
 #: Rendered covers by (bytes hash, cols). Moving along a shelf repaints the hero
 #: with covers it has already drawn; rendering is pure, so reuse is safe.
-_COVER_CACHE: "dict[tuple[int, int], Text | None]" = {}
-_COVER_CACHE_MAX = 128
+_COVER_CACHE_MAX = 256
+_COVER_CACHE = BoundedCache(_COVER_CACHE_MAX)
 
 
 def render_cover(data: bytes, cols: int = 48) -> Text | None:
@@ -746,8 +814,6 @@ def render_cover(data: bytes, cols: int = 48) -> Text | None:
         hit = _COVER_CACHE[key]
         return hit.copy() if hit is not None else None
     art = _render_cover(data, cols)
-    if len(_COVER_CACHE) >= _COVER_CACHE_MAX:
-        _COVER_CACHE.pop(next(iter(_COVER_CACHE)))
     _COVER_CACHE[key] = art
     return art.copy() if art is not None else None
 

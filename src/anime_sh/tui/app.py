@@ -21,6 +21,7 @@ from ..app.library import LibraryService
 from ..app.playback import PlaybackService
 from ..app.search import SearchService
 from ..app.settings import SettingsService
+from ..domain.events import event_kind
 from ..domain.models import Audio
 from ..domain.ports import MetadataSource
 from .screens.home import HomeScreen
@@ -56,6 +57,9 @@ class TuiServices:
 # from config at all. `themes.available` is the list now, and the config value is
 # just a theme name.
 
+#: Playback events shown as a warning toast rather than a plain one.
+_WARN_KINDS = frozenset({"attempt_failed", "warning"})
+
 
 class AnimeShApp(App):
     CSS_PATH = "app.tcss"
@@ -80,7 +84,11 @@ class AnimeShApp(App):
     # A repeated failure is one fact, not two. A rate limit hit by the seasonal
     # load and again by whatever you typed next stacked two identical toasts over
     # the list, hiding the rows behind an error you had already read.
-    _REPEAT_TOAST_WINDOW_S = 8.0
+    #
+    # "Repeated" means *the same toast is still on screen*, not "within N
+    # seconds". A fixed window longer than the toast swallowed the second
+    # failure of a retry after the first had already faded: Enter, nothing.
+    _TOAST_TIMEOUT_S = 5.0  # Textual's own default when a caller gives none
 
     def __init__(
         self, services: TuiServices, *, theme: str = "sakura",
@@ -93,15 +101,26 @@ class AnimeShApp(App):
         # hardcoded SUB — so setting it to "dub" changed `anime play` and left
         # the screen you actually watch from subbed.
         self.audio = audio
-        self._recent_toast: tuple[str, float] = ("", 0.0)
+        # message -> monotonic time its toast leaves the screen
+        self._live_toasts: dict[str, float] = {}
 
     def notify(self, message: str, **kwargs):  # type: ignore[override]
-        """Drop a toast identical to one still on screen from moments ago."""
-        last, when = self._recent_toast
+        """Drop a toast identical to one still on screen from moments ago.
+
+        Plain text unless a caller says otherwise: Textual renders toasts as
+        markup, so an exception message holding ``[/x]`` raised inside the
+        markup parser (a crash) and a title like ``[Oshi no Ko]`` was read as a
+        style tag and vanished. Nothing here sends markup on purpose.
+        """
+        kwargs.setdefault("markup", False)
         now = monotonic()
-        if message == last and now - when < self._REPEAT_TOAST_WINDOW_S:
+        self._live_toasts = {m: t for m, t in self._live_toasts.items() if t > now}
+        if message in self._live_toasts:
             return None
-        self._recent_toast = (message, now)
+        timeout = kwargs.get("timeout")
+        if timeout is None:
+            timeout = self._TOAST_TIMEOUT_S
+        self._live_toasts[message] = now + timeout
         return super().notify(message, **kwargs)
 
     def get_default_screen(self) -> Screen:
@@ -117,14 +136,18 @@ class AnimeShApp(App):
         self.services.playback.set_on_event(self._on_playback_event)
 
     def _on_playback_event(self, msg: str) -> None:
-        self.notify(msg, timeout=3)
-        # These events also mark episode boundaries — an episode completing, the
-        # auto-next advancing — so refresh the detail screen's ✓/progress marks
-        # live. Without this a completion mid auto-next only shows after the
-        # whole run ends (you'd have to leave and re-open the screen).
+        kind = event_kind(msg)
+        self.notify(
+            str(msg), timeout=3,
+            severity="warning" if kind in _WARN_KINDS else "information",
+        )
+        # Only the events that can have changed watched/progress marks repaint
+        # the list (an episode starting, finishing, or auto-next moving on).
+        # Every other status line used to re-render the whole episode list, which
+        # threw the cursor back to the next-unwatched row mid-playback.
         from .screens.detail import DetailScreen
 
-        if isinstance(self.screen, DetailScreen):
+        if getattr(msg, "changes_marks", False) and isinstance(self.screen, DetailScreen):
             self.screen.refresh_marks()
 
     async def on_unmount(self) -> None:

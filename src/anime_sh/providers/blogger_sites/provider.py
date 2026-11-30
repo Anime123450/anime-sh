@@ -23,7 +23,9 @@ that resolves the Blogger video server-side and renders the ``googlevideo.com``
 URL into the page. The blob is opaque, so the wrapper URL itself is the
 candidate and the Blogger resolver reads the media URL out of the wrapper page.
 That path is 360p only and leans on the site's server, so it ranks just below
-animepahe.ch. :class:`BloggerSite` is the per-site config.
+animepahe.ch. Some episodes there use ``source=embed`` instead: the same wrapper
+around a megavid.buzz player, opened by :mod:`anime_sh.resolvers.megavid`.
+:class:`BloggerSite` is the per-site config.
 """
 
 from __future__ import annotations
@@ -145,7 +147,11 @@ class BloggerSiteProvider:
         ]
         for url in parse_other_iframes(html):
             host = _hostname(url)
-            if _resolvable_host(host):
+            if is_embed_wrapper(url):
+                # zorotv's other server: the same wrapper, ``source=embed``,
+                # around a megavid.buzz player. The megavid resolver unwraps it.
+                host = "megavid"
+            if host == "megavid" or _resolvable_host(host):
                 out.append(
                     StreamCandidate(
                         host=host,
@@ -250,6 +256,13 @@ def _is_blogger_embed(src: str) -> bool:
     return "blogger.com/video.g" in low or (
         "/player/?" in low and "source=blogger" in low
     )
+
+
+def is_embed_wrapper(src: str) -> bool:
+    """zorotv-style ``/player/?source=embed&url=…`` page: it holds a third-party
+    player iframe (megavid.buzz) rather than a Blogger video."""
+    low = src.lower()
+    return "/player/?" in low and "source=embed" in low
 
 
 def _mirror_iframes(html: str) -> list[str]:

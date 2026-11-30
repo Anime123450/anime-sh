@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
 from datetime import date, datetime, timedelta, timezone
 
 from textual import work
@@ -39,7 +40,10 @@ from textual.widgets import Input, Label, Static
 from ...domain.models import Season, Status
 from ..cards import CARD_COLS, CARD_ROWS, PosterCard, Shelf
 from ..coverart import (
+    COVER_RETRY_S,
+    BoundedCache,
     cached_cover,
+    cover_known_missing,
     cover_rows,
     faded_banner,
     fetch_cover,
@@ -55,6 +59,7 @@ from ..format import (
     hero_facts_markup,
     search_caption,
 )
+from ..guard import guarded
 from ..preview import render as preview_render
 from ..shell import (
     SECTIONS,
@@ -235,7 +240,12 @@ class HomeScreen(Screen):
         #: never re-reads the disk and never re-fetches. The disk cache in
         #: `coverart` is what makes the *first* paint cheap; this is what makes
         #: the hundredth free.
-        self._covers: dict[int, bytes] = {}
+        #: Bounded, and holding only real answers: bytes, or b"" for a cover
+        #: the server said it doesn't have (404). A failed *attempt* is not an
+        #: answer -- see `_cover_retry` (TUI-13).
+        self._covers: BoundedCache = BoundedCache(256)
+        #: AniList id (or ("banner", id)) -> when a transient failure may be retried.
+        self._cover_retry: BoundedCache = BoundedCache(256)
         #: Watch progress by AniList id, for re-cutting a caption when a
         #: countdown ticks. The card carries the caption; the numbers behind it
         #: live here.
@@ -489,7 +499,7 @@ class HomeScreen(Screen):
         if facts:
             avail -= FACTS_WIDTH + self._GUTTER
         # The banner also needs the show in the hero to have one.
-        banner = self.__dict__.get("_banners", {}).get(getattr(self, "_hero_id", None))
+        banner = self._banner_cache().get(getattr(self, "_hero_id", None))
         return facts, bool(facts and banner and avail >= self.HERO_BANNER_MIN)
 
     def _hero_columns(self) -> tuple[int, int]:
@@ -752,7 +762,7 @@ class HomeScreen(Screen):
         """
         if self._hero_columns() == (0, 0) and not self._hero_shows()[0]:
             return
-        banners = self.__dict__.setdefault("_banners", {})
+        banners = self._banner_cache()
         aid = anime.id.anilist
         if aid in banners:
             self._show_banner(aid, banners[aid] or None)
@@ -765,9 +775,13 @@ class HomeScreen(Screen):
             return
         self._fetch_banner(anime)
 
+    def _banner_cache(self) -> BoundedCache:
+        return self.__dict__.setdefault("_banners", BoundedCache(64))
+
     @work(group="banner", exclusive=True)
+    @guarded("decoration", toast=False)
     async def _fetch_banner(self, anime) -> None:
-        banners = self.__dict__.setdefault("_banners", {})
+        banners = self._banner_cache()
         aid = anime.id.anilist
         url = getattr(anime, "banner_url", None)
         if not url or not anime.average_score:
@@ -779,14 +793,22 @@ class HomeScreen(Screen):
                     url = url or full.banner_url
                     if self._hero_id == aid:
                         self._paint_facts(anime)
+        if self._cover_cooling(("banner", aid)):
+            return
         data = await fetch_cover(url) if url else None
-        banners[aid] = data or b""
+        if data:
+            banners[aid] = data
+        elif not url or cover_known_missing(url):
+            banners[aid] = b""  # no banner exists: remembered
+        else:
+            self._cover_failed(("banner", aid))  # transient: retry later
         if self._hero_id == aid:
             # Whether there is a banner decides the prose's width, so the
             # whole hero is re-laid, not just the backdrop.
             self._paint_hero()
 
     @work(group="banner-draw", exclusive=True)
+    @guarded("decoration", toast=False)
     async def _show_banner(self, aid: int, data: bytes | None) -> None:
         """Draw the banner for show ``aid`` if it is still the one in the hero.
 
@@ -889,6 +911,7 @@ class HomeScreen(Screen):
             self._fetch_covers(missing)
 
     @work(group="covers")
+    @guarded("decoration", toast=False)
     async def _fetch_covers(self, wanted: list[tuple[int, str]]) -> None:
         """Fetch the covers not yet on disk, a few at a time."""
         gate = asyncio.Semaphore(self._COVER_GATE)
@@ -897,16 +920,30 @@ class HomeScreen(Screen):
             async with gate:
                 if anilist in self._covers:
                     return  # another shelf wanted the same show and got there
+                if self._cover_cooling(anilist):
+                    return  # failed a moment ago; not once per shelf
                 data = await fetch_cover(url)
-                # The attempt is recorded even when it fails, so a cover that
-                # 404s is tried once rather than re-requested by every shelf it
-                # appears on. An empty entry paints nothing, which is what a
-                # missing poster should do anyway.
-                self._covers[anilist] = data or b""
                 if data:
+                    self._covers[anilist] = data
                     self._apply_cover(anilist, data)
+                elif cover_known_missing(url):
+                    # A real 404: remembered, so it isn't asked again. An empty
+                    # entry paints nothing, which is what a missing poster
+                    # should do anyway.
+                    self._covers[anilist] = b""
+                else:
+                    # Offline / timeout / 5xx: says nothing about the image.
+                    # Don't brand it missing for the rest of the session.
+                    self._cover_failed(anilist)
 
         await asyncio.gather(*(one(a, u) for a, u in wanted))
+
+    def _cover_cooling(self, key) -> bool:
+        until = self._cover_retry.get(key)
+        return until is not None and time.monotonic() < until
+
+    def _cover_failed(self, key) -> None:
+        self._cover_retry[key] = time.monotonic() + COVER_RETRY_S
 
     def _apply_cover(self, anilist: int, data: bytes) -> None:
         """Hand freshly-arrived bytes to every card showing that show.
@@ -1205,6 +1242,7 @@ class HomeScreen(Screen):
     # AniList sync
     # ------------------------------------------------------------------ #
     @work(exclusive=True, group="autosync")
+    @guarded("Auto-sync failed")
     async def _auto_sync(self) -> None:
         """Pull the linked AniList list on launch so Continue Watching reflects
         progress made on other devices. Best-effort: no linked account, or any
@@ -1381,6 +1419,7 @@ class HomeScreen(Screen):
         return {a.id.anilist: a for a in results if a is not None}
 
     @work(exclusive=True, group="favorites")
+    @guarded("Couldn't load favorites")
     async def _load_favorites(self) -> None:
         try:
             items = await self.app.services.library.favorites()
@@ -1390,6 +1429,7 @@ class HomeScreen(Screen):
         await self._fill_shelf(SECTIONS[2], built)
 
     @work(exclusive=True, group="airing")
+    @guarded("Couldn't load the airing schedule")
     async def _load_airing(self) -> None:
         """Every episode airing on the user's calendar day, in air-time order.
 
@@ -1430,6 +1470,7 @@ class HomeScreen(Screen):
                 shelf.scroll_to_widget(shelf.cards[upcoming], animate=False)
 
     @work(exclusive=True, group="seasonal")
+    @guarded("Couldn't load this season")
     async def _load_seasonal(self) -> None:
         season, year = _current_season()
         sec = SECTIONS[3]
@@ -1449,6 +1490,7 @@ class HomeScreen(Screen):
         self._hide_seasonal_duplicates()
 
     @work(exclusive=True, group="trending")
+    @guarded("Couldn't load trending")
     async def _load_trending(self) -> None:
         sec = SECTIONS[4]
         try:
@@ -1505,6 +1547,7 @@ class HomeScreen(Screen):
         self._debounce = self.set_timer(0.3, lambda: self._run_search(query))
 
     @work(exclusive=True, group="search")
+    @guarded("Search failed")
     async def _run_search(self, query: str) -> None:
         try:
             results = await self.app.services.search.search(query, limit=25)
