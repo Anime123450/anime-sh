@@ -73,6 +73,11 @@ class ProvidersConfig(BaseModel):
     #: points: matching runs on every search, across providers in parallel,
     #: with someone waiting on it.
     timeout_s: float = Field(default=8.0, gt=0)
+    #: How long one provider gets to list its episodes. Had no deadline at all:
+    #: a provider behind a slow mirror held the whole fallback walk for the
+    #: HTTP client's worst case (~45 s) before the next provider was tried.
+    #: Bounded above (R12) so a typo cannot park playback for an hour.
+    episodes_timeout_s: float = Field(default=8.0, gt=0, le=120)
     #: How long one provider gets to match a title. Was hardcoded, so raising
     #: `timeout_s` on a slow connection still left matching cut off at four
     #: seconds - and matching is the step that has to succeed first.

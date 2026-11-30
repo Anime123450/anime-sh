@@ -169,11 +169,22 @@ async def test_one_healthy_provider_is_enough_to_keep_skipping_the_open_one():
     assert "match" not in dead.calls
 
 
-async def test_manager_success_resets_failures():
+async def test_a_match_success_does_not_reset_playback_failures():
+    """Matching only says the site answers. Resetting the counter on it meant a
+    provider that matched instantly and never played anything had its failures
+    erased by the next search, so it never tripped (anikoto, 2026-09)."""
     store = MemHealthStore()
-    store.data["p"] = ProviderHealth("p", BreakerState.CLOSED, 1, None)
+    store.data["p"] = ProviderHealth("p", BreakerState.CLOSED, 2, None)
     mgr = ProviderManager([FakeProvider("p")], health_store=store)
     await mgr.resolve_sources(make_anime())
+    assert store.data["p"].consecutive_failures == 2
+
+
+async def test_a_confirmed_playback_resets_failures():
+    store = MemHealthStore()
+    store.data["p"] = ProviderHealth("p", BreakerState.CLOSED, 2, None)
+    mgr = ProviderManager([FakeProvider("p")], health_store=store)
+    await mgr.record_playback("p", playable=True)
     assert store.data["p"].consecutive_failures == 0
 
 

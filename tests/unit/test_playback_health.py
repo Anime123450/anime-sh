@@ -49,11 +49,70 @@ async def _collect(service):
     return [item async for item in service._candidate_streams(ANIME, 1.0, Audio.SUB)]
 
 
-async def test_a_provider_that_yields_a_stream_is_recorded_playable():
+class _Ev:
+    def __init__(self, position_s, eof=False):
+        self.position_s, self.duration_s, self.eof = position_s, 1400, eof
+        self.paused, self.reason = False, "eof" if eof else None
+
+
+class _Handle:
+    def __init__(self, positions):
+        self._positions = positions
+
+    async def events(self):
+        for i, pos in enumerate(self._positions):
+            yield _Ev(pos, eof=i == len(self._positions) - 1)
+
+    async def seek(self, s): ...
+
+    async def stop(self): ...
+
+
+class _OnePlayer:
+    name = "one"
+
+    def __init__(self, positions=(5, 1390)):
+        self._positions = positions
+
+    def available(self):
+        return True
+
+    async def play(self, stream, *, title, start_s=0):
+        return _Handle(self._positions)
+
+
+def _playing_service(manager, resolvers, player):
+    return PlaybackService(
+        providers=manager, resolvers=resolvers, player=player,
+        library=FakeLibrary(), auto_next=False,
+    )
+
+
+async def test_resolving_a_stream_is_not_playing_it():
+    """A resolved URL proves nothing: only a first frame credits the provider.
+    It used to be recorded playable the moment a stream resolved, so a provider
+    whose streams never started stayed 'healthy' forever."""
     manager = _manager(FakeProvider("probe", episodes_for={"probe-key": [1.0]}))
     service = _service(manager, [FakeResolver("fake", host="mp4upload")])
     assert await _collect(service)
+    assert manager.recorded == []
+
+
+async def test_a_provider_whose_stream_shows_a_first_frame_is_recorded_playable():
+    manager = _manager(FakeProvider("probe", episodes_for={"probe-key": [1.0]}))
+    service = _playing_service(
+        manager, [FakeResolver("fake", host="mp4upload")], _OnePlayer()
+    )
+    await service.play_and_track(ANIME, 1.0)
     assert manager.recorded == [("probe", True)]
+
+
+async def test_the_resolve_only_path_never_records_a_success():
+    """--json and downloads resolve without playing: no success to report."""
+    manager = _manager(FakeProvider("probe", episodes_for={"probe-key": [1.0]}))
+    service = _service(manager, [FakeResolver("fake", host="mp4upload")])
+    await service.resolve(ANIME, 1.0)
+    assert manager.recorded == []
 
 
 async def test_a_provider_whose_hosts_all_fail_is_recorded_unplayable():
@@ -64,9 +123,10 @@ async def test_a_provider_whose_hosts_all_fail_is_recorded_unplayable():
     assert manager.recorded == [("probe", False)]
 
 
-async def test_a_provider_with_no_candidates_is_a_miss_not_a_failure():
-    """A provider that simply does not carry this episode is still healthy —
-    otherwise every niche title would trip every breaker."""
+async def test_a_provider_with_no_candidates_is_a_failure():
+    """It lists the episode and offers nothing to play: that is the page being
+    broken (anikoto after its hosts moved), and it has to count against the
+    breaker or the provider sorts first for ever."""
     class _NoCandidates(FakeProvider):
         async def candidates(self, episode):
             return []
@@ -74,17 +134,15 @@ async def test_a_provider_with_no_candidates_is_a_miss_not_a_failure():
     manager = _manager(_NoCandidates("probe", episodes_for={"probe-key": [1.0]}))
     service = _service(manager, [FakeResolver("fake", host="mp4upload")])
     assert await _collect(service) == []
-    assert manager.recorded == []
+    assert manager.recorded == [("probe", False)]
 
 
-async def test_success_is_recorded_even_when_the_caller_stops_at_the_first_stream():
-    """Callers break out as soon as they have something to play, so anything
-    recorded after the loop would never run on the one path that matters."""
-    manager = _manager(FakeProvider("probe", episodes_for={"probe-key": [1.0]}))
+async def test_a_provider_that_just_lacks_the_episode_is_a_miss_not_a_failure():
+    """Otherwise every niche title would trip every breaker."""
+    manager = _manager(FakeProvider("probe", episodes_for={"probe-key": [7.0]}))
     service = _service(manager, [FakeResolver("fake", host="mp4upload")])
-    async for _ in service._candidate_streams(ANIME, 1.0, Audio.SUB):
-        break
-    assert manager.recorded == [("probe", True)]
+    assert await _collect(service) == []
+    assert manager.recorded == []
 
 
 async def test_a_manager_without_the_hook_still_plays():
