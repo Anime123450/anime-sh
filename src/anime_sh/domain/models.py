@@ -250,6 +250,9 @@ class Subtitle:
     lang: str
     label: str | None = None
     default: bool = False
+    # A forced track carries only signs/songs/foreign-language lines, not the
+    # dialogue. Providers that flag it set this; labels are checked as well.
+    forced: bool = False
 
 
 @dataclass(frozen=True, slots=True)

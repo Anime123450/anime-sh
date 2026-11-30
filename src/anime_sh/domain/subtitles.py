@@ -34,6 +34,24 @@ def player_language_tags(value: str | None) -> str:
     return code
 
 
+_FORCED_RE = re.compile(r"\b(forced|signs?|songs?)\b", re.IGNORECASE)
+_SDH_RE = re.compile(r"\b(sdh|cc|hearing[- ]impaired)\b", re.IGNORECASE)
+
+
+def is_forced(subtitle: Subtitle) -> bool:
+    """True for a signs-and-songs-only track (flagged, or named that way)."""
+    return subtitle.forced or bool(_FORCED_RE.search(subtitle.label or ""))
+
+
+def _kind(subtitle: Subtitle) -> int:
+    """0 full dialogue track, 1 SDH/CC (dialogue plus sound cues), 2 forced."""
+    if is_forced(subtitle):
+        return 2
+    if _SDH_RE.search(subtitle.label or ""):
+        return 1
+    return 0
+
+
 def prioritize_subtitles(
     subtitles: Sequence[Subtitle], preferred_language: str | None
 ) -> tuple[Subtitle, ...]:
@@ -42,16 +60,23 @@ def prioritize_subtitles(
     Provider labels vary (``en-US``, ``eng``, ``English (US)``), so compare
     normalized primary language codes. If there is no match, retain the source's
     declared default rather than silently choosing an arbitrary language.
+
+    Within a language, a full dialogue track beats an SDH/CC one, and a forced
+    (signs and songs only) track goes last: AniZone lists "English - Forced"
+    before "English", and picking it played whole episodes with no dialogue
+    subtitles. The provider's default flag breaks ties between full tracks.
     """
     preferred = _language_code(preferred_language or "")
 
-    def rank(item: tuple[int, Subtitle]) -> tuple[int, int]:
+    def rank(item: tuple[int, Subtitle]) -> tuple[int, int, int, int]:
         index, subtitle = item
         if preferred and _language_code(subtitle.lang) == preferred:
-            return (0, index)
-        if subtitle.default:
-            return (1 if preferred else 0, index)
-        return (2 if preferred else 1, index)
+            tier = 0
+        elif subtitle.default:
+            tier = 1 if preferred else 0
+        else:
+            tier = 2 if preferred else 1
+        return (tier, _kind(subtitle), 0 if subtitle.default else 1, index)
 
     return tuple(subtitle for _, subtitle in sorted(enumerate(subtitles), key=rank))
 
@@ -87,8 +112,9 @@ def repair_webvtt(text: str) -> str:
             if j < len(lines):
                 nxt = lines[j]
                 after = lines[j + 1] if j + 1 < len(lines) else ""
-                starts_block = ("-->" in nxt or "-->" in after
-                                or nxt.startswith(_VTT_BLOCKS))
+                starts_block = (
+                    "-->" in nxt or "-->" in after or nxt.startswith(_VTT_BLOCKS)
+                )
                 if not starts_block:
                     i = j  # blank line(s) inside the cue: drop them
                     continue
@@ -96,4 +122,3 @@ def repair_webvtt(text: str) -> str:
         out.append(line)
         i += 1
     return "\n".join(out)
-
