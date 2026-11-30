@@ -208,6 +208,8 @@ class DetailScreen(Screen):
         self.audio = audio  # local fallback; None means app playback preference
         self._numbers: list[float] = []
         self._available: set[float] | None = None
+        #: The episode a play worker is resolving/playing right now (TUI-07).
+        self._playing: float | None = None
         # What we know about the sources, which the list alone cannot say:
         #   checking   nobody has answered yet
         #   listed     at least one source lists episodes (``_available``)
@@ -1096,8 +1098,36 @@ class DetailScreen(Screen):
         if self._numbers:
             await self._render_episodes(self._numbers, available=self._available)
 
-    @work(exclusive=True, group="play")
-    async def _play(self, number: float) -> None:
+    def _play(self, number: float) -> None:
+        """Start playing ``number`` -- unless an episode is already starting.
+
+        The worker used to be ``exclusive``, so a second Enter while the first
+        was still resolving silently cancelled it and began again: a user
+        hammering Enter on a slow provider never got anywhere, and was never
+        told why. Now the second press says so and leaves the first alone.
+        """
+        busy = self._playing
+        if busy is not None:
+            same = busy == number
+            self.notify(
+                f"Episode {busy:g} is already starting — hang on."
+                if same else
+                f"Episode {busy:g} is still starting; wait for it before "
+                f"starting Episode {number:g}.",
+                severity="warning", timeout=4,
+            )
+            return
+        self._playing = number
+        self._play_worker(number)
+
+    @work(group="play")
+    async def _play_worker(self, number: float) -> None:
+        try:
+            await self._play_episode(number)
+        finally:
+            self._playing = None
+
+    async def _play_episode(self, number: float) -> None:
         total = self.anime.episode_count
         label = f"{number:g}/{total}" if total else f"{number:g}"
         self.notify(f"Resolving Episode {label}…", timeout=4)
