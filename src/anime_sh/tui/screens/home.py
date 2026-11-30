@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
 from datetime import date, datetime, timedelta, timezone
 
 from textual import work
@@ -39,7 +40,10 @@ from textual.widgets import Input, Label, Static
 from ...domain.models import Season, Status
 from ..cards import CARD_COLS, CARD_ROWS, PosterCard, Shelf
 from ..coverart import (
+    COVER_RETRY_S,
+    BoundedCache,
     cached_cover,
+    cover_known_missing,
     cover_rows,
     faded_banner,
     fetch_cover,
@@ -235,7 +239,12 @@ class HomeScreen(Screen):
         #: never re-reads the disk and never re-fetches. The disk cache in
         #: `coverart` is what makes the *first* paint cheap; this is what makes
         #: the hundredth free.
-        self._covers: dict[int, bytes] = {}
+        #: Bounded, and holding only real answers: bytes, or b"" for a cover
+        #: the server said it doesn't have (404). A failed *attempt* is not an
+        #: answer -- see `_cover_retry` (TUI-13).
+        self._covers: BoundedCache = BoundedCache(256)
+        #: AniList id (or ("banner", id)) -> when a transient failure may be retried.
+        self._cover_retry: BoundedCache = BoundedCache(256)
         #: Watch progress by AniList id, for re-cutting a caption when a
         #: countdown ticks. The card carries the caption; the numbers behind it
         #: live here.
@@ -489,7 +498,7 @@ class HomeScreen(Screen):
         if facts:
             avail -= FACTS_WIDTH + self._GUTTER
         # The banner also needs the show in the hero to have one.
-        banner = self.__dict__.get("_banners", {}).get(getattr(self, "_hero_id", None))
+        banner = self._banner_cache().get(getattr(self, "_hero_id", None))
         return facts, bool(facts and banner and avail >= self.HERO_BANNER_MIN)
 
     def _hero_columns(self) -> tuple[int, int]:
@@ -752,7 +761,7 @@ class HomeScreen(Screen):
         """
         if self._hero_columns() == (0, 0) and not self._hero_shows()[0]:
             return
-        banners = self.__dict__.setdefault("_banners", {})
+        banners = self._banner_cache()
         aid = anime.id.anilist
         if aid in banners:
             self._show_banner(aid, banners[aid] or None)
@@ -765,9 +774,12 @@ class HomeScreen(Screen):
             return
         self._fetch_banner(anime)
 
+    def _banner_cache(self) -> BoundedCache:
+        return self.__dict__.setdefault("_banners", BoundedCache(64))
+
     @work(group="banner", exclusive=True)
     async def _fetch_banner(self, anime) -> None:
-        banners = self.__dict__.setdefault("_banners", {})
+        banners = self._banner_cache()
         aid = anime.id.anilist
         url = getattr(anime, "banner_url", None)
         if not url or not anime.average_score:
@@ -779,8 +791,15 @@ class HomeScreen(Screen):
                     url = url or full.banner_url
                     if self._hero_id == aid:
                         self._paint_facts(anime)
+        if self._cover_cooling(("banner", aid)):
+            return
         data = await fetch_cover(url) if url else None
-        banners[aid] = data or b""
+        if data:
+            banners[aid] = data
+        elif not url or cover_known_missing(url):
+            banners[aid] = b""  # no banner exists: remembered
+        else:
+            self._cover_failed(("banner", aid))  # transient: retry later
         if self._hero_id == aid:
             # Whether there is a banner decides the prose's width, so the
             # whole hero is re-laid, not just the backdrop.
@@ -897,16 +916,30 @@ class HomeScreen(Screen):
             async with gate:
                 if anilist in self._covers:
                     return  # another shelf wanted the same show and got there
+                if self._cover_cooling(anilist):
+                    return  # failed a moment ago; not once per shelf
                 data = await fetch_cover(url)
-                # The attempt is recorded even when it fails, so a cover that
-                # 404s is tried once rather than re-requested by every shelf it
-                # appears on. An empty entry paints nothing, which is what a
-                # missing poster should do anyway.
-                self._covers[anilist] = data or b""
                 if data:
+                    self._covers[anilist] = data
                     self._apply_cover(anilist, data)
+                elif cover_known_missing(url):
+                    # A real 404: remembered, so it isn't asked again. An empty
+                    # entry paints nothing, which is what a missing poster
+                    # should do anyway.
+                    self._covers[anilist] = b""
+                else:
+                    # Offline / timeout / 5xx: says nothing about the image.
+                    # Don't brand it missing for the rest of the session.
+                    self._cover_failed(anilist)
 
         await asyncio.gather(*(one(a, u) for a, u in wanted))
+
+    def _cover_cooling(self, key) -> bool:
+        until = self._cover_retry.get(key)
+        return until is not None and time.monotonic() < until
+
+    def _cover_failed(self, key) -> None:
+        self._cover_retry[key] = time.monotonic() + COVER_RETRY_S
 
     def _apply_cover(self, anilist: int, data: bytes) -> None:
         """Hand freshly-arrived bytes to every card showing that show.
