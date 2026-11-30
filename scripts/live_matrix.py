@@ -209,6 +209,21 @@ async def resolve_host(c, candidate, quality: str) -> dict:
     return out
 
 
+async def unsupported_embeds(provider, ep: Episode) -> str:
+    """For blogger-style sites: which embed hosts exist but no resolver opens
+    (so "0 candidates" reads as "site only embeds X", not "scraper broke")."""
+    parse = getattr(sys.modules.get(type(provider).__module__), "parse_other_iframes", None)
+    base = getattr(provider, "_base", None)
+    if parse is None or base is None:
+        return ""
+    try:
+        page = await provider._get(f"/{ep.episode_key}/")
+    except Exception:  # noqa: BLE001
+        return ""
+    hosts = sorted({urlsplit(u).hostname or "?" for u in parse(page)})
+    return f" (page embeds only unsupported hosts: {', '.join(hosts)})" if hosts else ""
+
+
 async def run_cell(c, provider, anime: Anime, title: dict, args) -> Cell:
     wanted = title["episode"]
     cell = Cell(provider=provider.name, title=title["key"], episode=wanted)
@@ -219,39 +234,34 @@ async def run_cell(c, provider, anime: Anime, title: dict, args) -> Cell:
         cell.steps[step] = round(time.monotonic() - t0, 2)
 
     try:
-        # 1. match -- and the entry's own title, to catch a wrong show.
+        # 1. match -- the way the app picks a source: find_sources, then only
+        #    this season's entries (a sequel's title is nearly its prequel's).
         t0 = time.monotonic()
+        options: list = []
         try:
-            ref = await _bounded(provider.match(anime, Audio.SUB), args.match_timeout, "match")
-            if ref is not None:
-                options = await _bounded(
-                    provider.find_sources(anime, Audio.SUB), args.match_timeout, "find_sources")
-                opt = next((o for o in options if o.anime_key == ref.anime_key), None)
-                cell.matched_title = opt.title if opt else None
+            options = await _bounded(
+                provider.find_sources(anime, Audio.SUB), args.match_timeout, "find_sources")
         except Exception as e:  # noqa: BLE001
             cell.status, cell.detail = "no_match", _why(e)
             mark("match", t0)
             return cell
         mark("match", t0)
-        if ref is None:
-            cell.status, cell.detail = "no_match", "provider returned no match"
-            try:  # what it did offer, so "site gap" vs "matcher bug" is visible
-                offered = await _bounded(
-                    provider.find_sources(anime, Audio.SUB), args.match_timeout, "find_sources")
-                if offered:
-                    names = "; ".join(repr(o.title) for o in offered[:3])
-                    cell.detail = f"no match for this season; site offers: {names}"
-            except Exception:  # noqa: BLE001
-                pass
+        seasonal = c.provider_manager._this_season(anime, options)
+        if not seasonal:
+            cell.status = "no_match"
+            cell.detail = ("provider returned nothing" if not options else
+                           "only other seasons/shows: "
+                           + "; ".join(repr(o.title) for o in options[:3]))
             return cell
-        cell.anime_key = ref.anime_key
-        if cell.matched_title is not None:
-            ok, score = show_matches(anime, cell.matched_title)
-            if not ok:
-                cell.status = "wrong_show"
-                cell.detail = (f"matched {cell.matched_title!r} (score {score:.2f}) for "
-                               f"{anime.title.preferred!r}")
-                return cell
+        opt = seasonal[0]
+        ref = opt.ref()
+        cell.anime_key, cell.matched_title = opt.anime_key, opt.title
+        ok, score = show_matches(anime, opt.title)
+        if not ok:
+            cell.status = "wrong_show"
+            cell.detail = (f"matched {opt.title!r} (score {score:.2f}) for "
+                           f"{anime.title.preferred!r}")
+            return cell
 
         # 2. episodes
         t0 = time.monotonic()
@@ -288,6 +298,7 @@ async def run_cell(c, provider, anime: Anime, title: dict, args) -> Cell:
         cell.candidates = [f"{k.host}:{_safe_url(k.url)}" for k in cands]
         if not cands:
             cell.status, cell.detail = "0_candidates", "episode page has no embeds"
+            cell.detail += await unsupported_embeds(provider, ep)
             return cell
 
         # 4. resolve + probe, racing hosts like the app does
