@@ -173,7 +173,7 @@ async def test_a_repeated_message_does_not_stack_a_second_toast():
         # effect: how many notifications the app is holding. It posts a message
         # rather than appending directly, so each one needs a pump cycle before
         # it can be counted.
-        app._recent_toast = ("", 0.0)
+        app._live_toasts.clear()
         before = len(app._notifications)
 
         app.notify("AniList rate limited — try again in about 41s")
