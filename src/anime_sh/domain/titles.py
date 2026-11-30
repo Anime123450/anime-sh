@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Iterable
 
 _ROMAN = {
     "ii": 2, "iii": 3, "iv": 4, "v": 5,
@@ -127,3 +128,21 @@ def subtitle_conflict(a: str | None, b: str | None) -> bool:
     if not wa or not wb:
         return False  # nothing to compare on; do not invent a difference
     return wa < wb or wb < wa
+
+
+def conflicts_with_any(titles: Iterable[str | None], option: str | None) -> bool:
+    """Whether ``option`` carries (or lacks) a subtitle that rules it out as an
+    entry for the show known by ``titles``.
+
+    An option worded *exactly* like one of the show's own titles is that show,
+    whatever its other titles say. AniList's romaji often carries a light
+    novel's full subtitle — "Magical★Explorer: Eroge no Yuujin Chara ni Tensei
+    Shitakedo, …" — while sites list the short name, which is a strict subset of
+    it. Counting that as a conflict threw out the exact match and let an
+    unrelated show (Magical Sempai) play in its place.
+    """
+    titles = [t for t in titles if t]
+    words = _identity_words(option)
+    if words and any(_identity_words(t) == words for t in titles):
+        return False
+    return any(subtitle_conflict(t, option) for t in titles)
