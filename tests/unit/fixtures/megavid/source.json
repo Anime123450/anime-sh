@@ -1,0 +1,57 @@
+{
+  "status": "ok",
+  "source": "https://s-90.megavid.se/uwu/v1.REDACTED.REDACTED/master.txt",
+  "tracks": [
+    {
+      "file": "https://s-90.megavid.se/uwu/v1.REDACTED.REDACTED/asset.txt",
+      "label": "Arabic",
+      "kind": "captions",
+      "default": false
+    },
+    {
+      "file": "https://s-90.megavid.se/uwu/v1.REDACTED.REDACTED/asset.txt",
+      "label": "English",
+      "kind": "captions",
+      "default": true
+    },
+    {
+      "file": "https://s-90.megavid.se/uwu/v1.REDACTED.REDACTED/asset.txt",
+      "label": "French",
+      "kind": "captions",
+      "default": false
+    }
+  ],
+  "mega": false,
+  "animex": true,
+  "provider": "yuki",
+  "providers": [
+    {
+      "id": "yuki",
+      "tip": "Soft sub, Good, Multi quality",
+      "hard": false
+    },
+    {
+      "id": "sora",
+      "tip": "Soft sub, Fast, High quality",
+      "hard": false
+    },
+    {
+      "id": "nero",
+      "tip": "Sub and dub, Fastest, High quality",
+      "hard": false
+    }
+  ],
+  "chapters": [
+    {
+      "title": "Intro",
+      "start": 0,
+      "end": 89
+    },
+    {
+      "title": "Outro",
+      "start": 1460,
+      "end": 1549
+    }
+  ],
+  "type": "hls"
+}
