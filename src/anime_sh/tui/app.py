@@ -96,7 +96,14 @@ class AnimeShApp(App):
         self._recent_toast: tuple[str, float] = ("", 0.0)
 
     def notify(self, message: str, **kwargs):  # type: ignore[override]
-        """Drop a toast identical to one still on screen from moments ago."""
+        """Drop a toast identical to one still on screen from moments ago.
+
+        Plain text unless a caller says otherwise: Textual renders toasts as
+        markup, so an exception message holding ``[/x]`` raised inside the
+        markup parser (a crash) and a title like ``[Oshi no Ko]`` was read as a
+        style tag and vanished. Nothing here sends markup on purpose.
+        """
+        kwargs.setdefault("markup", False)
         last, when = self._recent_toast
         now = monotonic()
         if message == last and now - when < self._REPEAT_TOAST_WINDOW_S:
