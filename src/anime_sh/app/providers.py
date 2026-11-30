@@ -41,7 +41,7 @@ from ..domain.models import (
     StreamCandidate,
 )
 from ..domain.ports import HealthStore, Provider
-from ..domain.titles import season_number, subtitle_conflict
+from ..domain.titles import conflicts_with_any, season_number
 
 log = logging.getLogger(__name__)
 
@@ -362,7 +362,7 @@ class ProviderManager:
             # title variant rules an option out. If every provider hit conflicts,
             # failing closed is safer than recording progress against another
             # AniList entry.
-            and not any(subtitle_conflict(t, o.title) for t in titles)
+            and not conflicts_with_any(titles, o.title)
         ]
 
     async def _best_ref(
