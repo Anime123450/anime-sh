@@ -628,9 +628,11 @@ async def test_episode_list_not_doubled_by_concurrent_renders():
         assert len(detail.query_one("#episodes", ListView)) == 3  # not 15
 
 
-async def test_unavailable_episodes_stay_listed_but_inert():
-    # Planned 3 eps, only 1-2 available: the full season stays visible, the
-    # missing one is marked unavailable and selecting it does NOT play.
+async def test_unlisted_episodes_stay_listed_and_are_tried_anyway():
+    # Planned 3 eps, only 1-2 listed: the full season stays visible and the
+    # missing one is marked unavailable. It has aired, though, so Enter tries
+    # it (TUI-11) instead of refusing; truly unaired ones stay inert (see
+    # test_availability).
     app, playback = _make_app()
     playback.available = [1.0, 2.0]
     async with app.run_test() as pilot:
@@ -651,7 +653,7 @@ async def test_unavailable_episodes_stay_listed_but_inert():
         await pilot.pause()
         await app.workers.wait_for_complete()
         await pilot.pause()
-        assert playback.played == []  # inert, only a toast
+        assert playback.played == [(1, 3.0)]  # aired, just unlisted: tried
 
 
 async def test_home_survives_a_failing_library():
