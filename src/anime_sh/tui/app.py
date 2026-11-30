@@ -21,6 +21,7 @@ from ..app.library import LibraryService
 from ..app.playback import PlaybackService
 from ..app.search import SearchService
 from ..app.settings import SettingsService
+from ..domain.events import event_kind
 from ..domain.models import Audio
 from ..domain.ports import MetadataSource
 from .screens.home import HomeScreen
@@ -55,6 +56,9 @@ class TuiServices:
 # any name not in it — so a theme this app defines itself could never be applied
 # from config at all. `themes.available` is the list now, and the config value is
 # just a theme name.
+
+#: Playback events shown as a warning toast rather than a plain one.
+_WARN_KINDS = frozenset({"attempt_failed", "warning"})
 
 
 class AnimeShApp(App):
@@ -132,14 +136,18 @@ class AnimeShApp(App):
         self.services.playback.set_on_event(self._on_playback_event)
 
     def _on_playback_event(self, msg: str) -> None:
-        self.notify(msg, timeout=3)
-        # These events also mark episode boundaries — an episode completing, the
-        # auto-next advancing — so refresh the detail screen's ✓/progress marks
-        # live. Without this a completion mid auto-next only shows after the
-        # whole run ends (you'd have to leave and re-open the screen).
+        kind = event_kind(msg)
+        self.notify(
+            str(msg), timeout=3,
+            severity="warning" if kind in _WARN_KINDS else "information",
+        )
+        # Only the events that can have changed watched/progress marks repaint
+        # the list (an episode starting, finishing, or auto-next moving on).
+        # Every other status line used to re-render the whole episode list, which
+        # threw the cursor back to the next-unwatched row mid-playback.
         from .screens.detail import DetailScreen
 
-        if isinstance(self.screen, DetailScreen):
+        if getattr(msg, "changes_marks", False) and isinstance(self.screen, DetailScreen):
             self.screen.refresh_marks()
 
     async def on_unmount(self) -> None:
