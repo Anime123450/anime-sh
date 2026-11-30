@@ -300,33 +300,41 @@ class DeobfuscatingProxy:
         # thing being watched, and buffering all of it before sending a byte
         # added a full segment of latency to every segment, which is what turned
         # a fast connection into a stalling one.
+        fetched: tuple[int, bytes] | None = None
         if kind not in ("sub", "pl", "key"):
             try:
-                if self._stream_segment(req, real, headers):
-                    return
+                served = self._stream_segment(req, real, headers)
             except OSError:  # BrokenPipe / ConnectionReset / Aborted: mpv left
                 req.close_connection = True
                 return
             except Exception as e:  # noqa: BLE001 -- only before any byte went out
                 log.debug("streaming %s failed, falling back to buffered: %s",
                           real[:60], e)
+                served = None
+            if served is True:
+                return
+            # The stream path read the whole response when it could not relay
+            # it; handle that copy instead of asking the CDN a second time.
+            fetched = served or None
 
-        try:
-            resp = self._client.get(real, headers=headers)
-            body = resp.content
-        except Exception as e:  # noqa: BLE001
-            log.debug("proxy fetch failed for %s: %s", real[:60], e)
-            with contextlib.suppress(OSError):
-                req.send_error(502)
-            return
+        if fetched is None:
+            try:
+                resp = self._client.get(real, headers=headers)
+                fetched = (resp.status_code, resp.content)
+            except Exception as e:  # noqa: BLE001
+                log.debug("proxy fetch failed for %s: %s", real[:60], e)
+                with contextlib.suppress(OSError):
+                    req.send_error(502)
+                return
+        status_code, body = fetched
 
         # An error page is not a segment. Relaying a 403/500 HTML body as
         # "200 video/mp2t" made mpv fail on garbage it could not explain, and
         # (for a playlist) tried to rewrite it. Say what upstream said: its own
         # 4xx as is, anything else that is not a success as a bad gateway.
-        if not 200 <= resp.status_code < 300:
-            status = resp.status_code if 400 <= resp.status_code < 500 else 502
-            log.debug("proxy upstream %s answered %s", real[:60], resp.status_code)
+        if not 200 <= status_code < 300:
+            status = status_code if 400 <= status_code < 500 else 502
+            log.debug("proxy upstream %s answered %s", real[:60], status_code)
             with contextlib.suppress(OSError):
                 req.send_error(status)
             return
@@ -352,14 +360,18 @@ class DeobfuscatingProxy:
         else:
             self._respond(req, strip_media_prefix(body), "video/mp2t")
 
-    def _stream_segment(self, req, url: str, headers: dict | None) -> bool:
+    def _stream_segment(
+        self, req, url: str, headers: dict | None
+    ) -> bool | tuple[int, bytes]:
         """Relay a media segment as it arrives, stripping the decoy prefix.
 
-        Returns True when the response was fully served here, False to let the
-        caller fall back to the buffered path. Falling back rather than guessing
-        is deliberate: every early return below is a case where the *framing*
-        would be uncertain, and a wrong Content-Length on a keep-alive connection
-        desynchronises every request after it.
+        Returns True when the response was fully served here. Otherwise it
+        returns the upstream ``(status, body)``, read whole, for the buffered
+        path to handle. Falling back rather than guessing is deliberate: every
+        such case is one where the *framing* would be uncertain, and a wrong
+        Content-Length on a keep-alive connection desynchronises every request
+        after it. The body is handed over rather than fetched again, which used
+        to cost a second round trip for every playlist and chunked segment.
 
         Only the first ~96 KB has to be in hand to find the prefix — the decoy
         header is a couple of hundred bytes — so the rest goes straight out as it
@@ -367,15 +379,16 @@ class DeobfuscatingProxy:
         byte of it.
         """
         with self._client.stream("GET", url, headers=headers) as resp:
-            if resp.status_code != 200:
-                return False
             declared = resp.headers.get("Content-Length")
-            if declared is None:
-                return False  # cannot frame it; buffered path knows the length
+            # httpx decodes gzip/br on the way in, so a compressed response's
+            # Content-Length counts bytes that are not the ones relayed.
+            encoded = resp.headers.get("Content-Encoding", "identity").lower() != "identity"
+            if resp.status_code != 200 or declared is None or encoded:
+                return resp.status_code, resp.read()
             try:
                 upstream_len = int(declared)
             except ValueError:
-                return False
+                return resp.status_code, resp.read()
 
             chunks = resp.iter_bytes(_STREAM_CHUNK)
             head = b""
@@ -384,15 +397,12 @@ class DeobfuscatingProxy:
                 if len(head) >= _HEAD_BYTES:
                     break
 
-            # A variant playlist can arrive on a URL we expected to be a segment;
-            # it needs rewriting, which is the buffered path's job.
-            if head.lstrip()[:7] == b"#EXTM3U":
-                return False
-
             offset = _find_ts_offset(head) if head[:8] == _PNG_MAGIC else 0
             length = upstream_len - offset
-            if length < 0:
-                return False
+            # A variant playlist can arrive on a URL we expected to be a segment;
+            # it needs rewriting, which is the buffered path's job.
+            if head.lstrip()[:7] == b"#EXTM3U" or length < 0:
+                return resp.status_code, head + b"".join(chunks)
 
             req.send_response(200)
             req.send_header("Content-Type", "video/mp2t")

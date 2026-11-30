@@ -15,6 +15,7 @@ failed and nothing got faster. These tests drive real HTTP through a real
 
 from __future__ import annotations
 
+import gzip
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -68,6 +69,17 @@ def origin():
                 self.wfile.flush()
                 time.sleep(1.5)
                 self.wfile.write(SEGMENT[150_000:])
+                return
+            if self.path.startswith("/gzip"):
+                # A CDN that compresses the segment. httpx decodes it, so the
+                # bytes relayed are not the bytes Content-Length counted.
+                packed = gzip.compress(SEGMENT)
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp2t")
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(packed)))
+                self.end_headers()
+                self.wfile.write(packed)
                 return
             body = SEGMENT if self.path.startswith("/seg") else b"#EXTM3U\n/seg1.ts\n"
             self.send_response(200)
@@ -127,6 +139,32 @@ def test_a_response_without_a_length_falls_back_instead_of_guessing(origin, prox
 
     assert got.status_code == 200
     assert got.content == TS_BODY
+
+
+def test_falling_back_does_not_download_the_segment_twice(origin, proxy):
+    """The fallback reused nothing: it threw away the response the streaming
+    path had already opened and asked the CDN for the same segment again, so
+    every chunked segment and every playlist cost two round trips."""
+    base, served = origin
+    httpx.get(_proxied(proxy, f"{base}/nolength.ts"), timeout=30)
+    httpx.get(_proxied(proxy, f"{base}/index.m3u8"), timeout=30)
+
+    assert served == ["/nolength.ts", "/index.m3u8"]
+
+
+def test_a_compressed_segment_is_framed_by_what_is_actually_sent(origin, proxy):
+    """Content-Length counted the gzip bytes; httpx relays them decoded. The
+    stream path declared the compressed length and sent more than that, which
+    on a keep-alive connection corrupts every response after it."""
+    base, _ = origin
+    url = _proxied(proxy, f"{base}/gzip1.ts")
+    with httpx.Client(timeout=30) as client:
+        first = client.get(url)
+        second = client.get(url)
+
+    for resp in (first, second):
+        assert int(resp.headers["Content-Length"]) == len(resp.content)
+        assert resp.content == TS_BODY
 
 
 def test_a_playlist_is_still_rewritten_not_streamed(origin, proxy):
