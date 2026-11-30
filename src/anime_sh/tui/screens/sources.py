@@ -23,6 +23,7 @@ from textual.screen import Screen
 from textual.widgets import Label, ListItem, ListView, LoadingIndicator, Static
 
 from ...domain.models import Anime, Audio, SourceOption
+from ..guard import guarded
 from ..shell import ActionBar, TopBar, spaced
 from ..widgets import SourceItem, source_columns, source_header
 
@@ -151,6 +152,7 @@ class SourcesScreen(Screen):
         self.dismiss(None) if self.pick else self.app.pop_screen()
 
     @work(exclusive=True, group="sources")
+    @guarded("Couldn't list sources")
     async def _load_sources(self) -> None:
         failed = False
         try:
@@ -208,6 +210,7 @@ class SourcesScreen(Screen):
             self._check_episode(list(sources))
 
     @work(exclusive=True, group="source-episode")
+    @guarded("Couldn't check the sources")
     async def _check_episode(self, sources: list[SourceOption]) -> None:
         """Ask every listed source whether it carries ``self.episode``, filling
         each row in as its answer arrives (a slow provider doesn't hold the

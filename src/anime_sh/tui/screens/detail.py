@@ -39,9 +39,10 @@ from ..format import (
     next_episode_line,
     progress_bar,
 )
-from ..shell import ActionBar, TopBar, spaced
 from ..franchise_panel import FranchiseItem, FranchisePanel
+from ..guard import guarded
 from ..rows import _lit
+from ..shell import ActionBar, TopBar, spaced
 from ..widgets import EpisodeGrid, EpisodeItem
 from .confirm import ConfirmScreen
 from .sources import SourceChoice, SourcesScreen
@@ -280,6 +281,7 @@ class DetailScreen(Screen):
     # episode looking playable. Renders already serialise on `_render_lock`
     # and a newer one supersedes an older, so the two can safely overlap.
     @work(exclusive=True, group="relayout")
+    @guarded("Couldn't re-lay the episode list")
     async def _relayout_episodes(self) -> None:
         await self._render_episodes(self._numbers, available=self._available)
 
@@ -447,6 +449,7 @@ class DetailScreen(Screen):
         self._load_franchise_worker()
 
     @work(exclusive=True, group="franchise")
+    @guarded("Couldn't load the franchise")
     async def _load_franchise_worker(self) -> None:
         svc = getattr(self.app.services, "franchise", None)
         if not svc or not hasattr(svc, "build"):
@@ -496,6 +499,7 @@ class DetailScreen(Screen):
                             ("o", "order"), ("v", "layout")))
 
     @work(exclusive=True, group="cover")
+    @guarded("decoration", toast=False)
     async def _load_cover(self) -> None:
         # Cover art is pure decoration: fetch + render off the main path, and
         # never surface a failure (no Pillow, offline, odd image → just skip).
@@ -601,6 +605,7 @@ class DetailScreen(Screen):
             self._remount_cover()
 
     @work(exclusive=True, group="cover")
+    @guarded("decoration", toast=False)
     async def _remount_cover(self) -> None:
         await self._mount_cover()
 
@@ -732,6 +737,7 @@ class DetailScreen(Screen):
         self._refresh_marks_worker()
 
     @work(exclusive=True, group="marks")
+    @guarded("Couldn't refresh the watched marks")
     async def _refresh_marks_worker(self) -> None:
         try:
             await self._load_marks()
@@ -1067,6 +1073,7 @@ class DetailScreen(Screen):
         self._mark_franchise_entry_worker(anime)
 
     @work(group="mark-write")
+    @guarded("Couldn't mark entry watched")
     async def _mark_franchise_entry_worker(self, anime: Anime) -> None:
         name = anime.title.preferred
         svc = getattr(self.app.services, "franchise", None)
@@ -1101,6 +1108,7 @@ class DetailScreen(Screen):
     # event's refresh cancel it mid-flight, losing the mark. Two quick writes
     # both run for the same reason.
     @work(group="mark-write")
+    @guarded("Couldn't mark episode")
     async def _mark_episodes_up_to_worker(self, num: float) -> None:
         lib = getattr(self.app.services, "library", None)
         if lib is None or not hasattr(lib, "mark_watched"):
@@ -1150,6 +1158,7 @@ class DetailScreen(Screen):
         self._play_worker(number)
 
     @work(group="play")
+    @guarded("Playback error")
     async def _play_worker(self, number: float) -> None:
         try:
             await self._play_episode(number)
@@ -1250,6 +1259,7 @@ class DetailScreen(Screen):
         self._open_next_season()
 
     @work(exclusive=True, group="sequel")
+    @guarded("Couldn't open the next season")
     async def _open_next_season(self) -> None:
         try:
             sequel = await self.app.services.metadata.sequel(self.anime.id)
