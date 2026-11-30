@@ -358,7 +358,12 @@ class MpvPlaybackHandle:
             if event == "property-change":
                 name, value = msg.get("name"), msg.get("data")
                 if name == "time-pos" and value is not None:
-                    position = int(value)
+                    # mpv reports this every frame (24/s measured); consumers
+                    # work in whole seconds, so only a new one is worth a wakeup.
+                    second = int(value)
+                    if second == position and progressed:
+                        continue
+                    position = second
                     progressed = progressed or position > 0
                     yield MpvEvent(position, duration, paused, eof=False)
                 elif name == "duration" and value is not None:
@@ -662,6 +667,14 @@ class MpvPlayer:
                 # track; --referrer/--user-agent are global, so this input gets
                 # them too.
                 args.append(f"--audio-file={stream.audio_url}")
+                # An external audio file is seeked on its own demuxer, exactly
+                # to the target, while the video restarts at the keyframe
+                # before it; mpv then mutes until the video catches up. On
+                # AniZone that turned every `seek -5` into 0.4-4 s of silent
+                # video (mean 1.9 s). Precise seeks decode the video up to the
+                # target as well, and the gap went to zero. Muxed streams keep
+                # mpv's faster keyframe seeks; `player.args` still overrides.
+                args.append("--hr-seek=yes")
             else:
                 log.warning("skipping audio track with unsupported URL %r",
                             stream.audio_url[:80])
