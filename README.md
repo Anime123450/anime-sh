@@ -415,12 +415,18 @@ anime auth login
 ```
 
 It asks for the client id, then the secret (typed hidden, so it stays out of
-your shell history). To script it, pass both: `anime auth login --client-id 12345
---secret YOUR_SECRET`. Use your real values with no angle brackets; PowerShell
-rejects a bare `<`.
+your shell history). To script it, set `ANIME_SH_ANILIST_CLIENT_ID` and
+`ANIME_SH_ANILIST_CLIENT_SECRET` (or pass `--client-id 12345 --secret YOUR_SECRET`;
+a flag value ends up in your shell history, the environment does not). Use your
+real values with no angle brackets; PowerShell rejects a bare `<`. The code or
+token you paste afterwards is typed hidden too.
 
-The token is written to your own config directory with `0600` permissions, goes
-nowhere but AniList, and `anime auth logout` deletes it. Nothing about your
+The token is saved as a plain JSON file in your own config directory. On Linux
+and macOS it is created with `0600` permissions; on Windows there are no such
+mode bits, and what keeps other accounts out is that the file lives under your
+user profile. Either way it is not encrypted, so anyone who can read your
+profile can read it. It goes nowhere but AniList, and `anime auth logout`
+deletes it. Nothing about your
 account is stored in this project.
 
 ---
@@ -494,7 +500,7 @@ anime --install-completion
 
 In the app, **`,`** opens Settings: appearance, playback, sources and downloads
 on tabs, saved as you change them. From a shell, `anime config set
-<section>.<key> <value>` writes one and `anime config get` reads it back. Only keys you set are stored, so defaults can keep improving without
+ui.theme nord` (any `section.key value`) writes one and `anime config get` reads it back. Only keys you set are stored, so defaults can keep improving without
 your file pinning them in place.
 
 | Section | Keys |
