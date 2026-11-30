@@ -1196,7 +1196,10 @@ class DetailScreen(Screen):
         everything as it was.
         """
         self.app.push_screen(
-            SourcesScreen(self.anime, audio=self._effective_audio(), pick=True),
+            SourcesScreen(
+                self.anime, audio=self._effective_audio(), pick=True,
+                episode=self._cursor_episode(),
+            ),
             self._source_chosen,
         )
 
