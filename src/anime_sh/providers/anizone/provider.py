@@ -24,7 +24,6 @@ import html as html_lib
 import json
 import logging
 import re
-from difflib import SequenceMatcher
 
 from ...domain.errors import ProviderError, ProviderUnavailable
 from ...domain.models import (
@@ -38,15 +37,12 @@ from ...domain.models import (
     Subtitle,
 )
 from ...infra.http import CloudflareChallenge, HttpClient, HttpError
+from .._matching import gather_terms, scored_matches, season_first
 
 log = logging.getLogger(__name__)
 
 BASE = "https://anizone.to"
 AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:150.0) Gecko/20100101 Firefox/150.0"
-
-
-def _norm(s: str) -> str:
-    return "".join(ch.lower() for ch in s if ch.isalnum())
 
 
 class AnizoneProvider:
@@ -87,19 +83,20 @@ class AnizoneProvider:
         # through to providers that actually have a dub (hianime).
         if audio is Audio.DUB:
             return []
-        seen: dict[str, dict] = {}
-        for query in _search_terms(anime):
-            html = await self._get("/anime", {"search": query})
-            for item in parse_search(html):
-                seen.setdefault(item["id"], item)
-            if seen:
-                break
+
+        async def fetch(query: str) -> list[dict]:
+            return parse_search(await self._get("/anime", {"search": query}))
+
+        # All terms, merged: the romaji search can return only a recap
+        # ("Kaijuu 8 Gou Dai 1 Ki Soushuuhen") while the English one finds the
+        # show; stopping at the first non-empty answer picked the recap.
+        ranked = await gather_terms(anime, fetch, score=_ranked)
         return [
             SourceOption(
                 provider=self.name, anime_key=it["id"], title=it["title"],
                 episode_count=None, audio=audio, confidence=it["_score"],
             )
-            for it in _ranked(anime, list(seen.values()))
+            for it in ranked
         ]
 
     async def episodes(self, ref: ProviderRef, anime_id: AnimeId) -> list[Episode]:
@@ -252,33 +249,6 @@ def parse_subtitles(html: str) -> tuple[Subtitle, ...]:
     return tuple(subs)
 
 
-def _search_terms(anime: Anime) -> list[str]:
-    terms = [anime.title.romaji, anime.title.english, *anime.title.synonyms]
-    seen, out = set(), []
-    for t in terms:
-        if t and t not in seen:
-            seen.add(t)
-            out.append(t)
-    return out or [anime.title.preferred]
-
-
-_MATCH_THRESHOLD = 0.55
-
-
 def _ranked(anime: Anime, items: list[dict]) -> list[dict]:
-    """Fuzzy-matched cards, best title first."""
-    targets = [
-        _norm(t)
-        for t in (anime.title.romaji, anime.title.english, *anime.title.synonyms)
-        if t
-    ]
-    scored: list[dict] = []
-    for item in items:
-        names = [_norm(n) for n in item.get("titles") or [item["title"]]]
-        sim = max((SequenceMatcher(None, n, t).ratio() for n in names if n for t in targets),
-                  default=0.0)
-        if sim >= _MATCH_THRESHOLD:
-            item = dict(item)
-            item["_score"] = round(sim, 3)
-            scored.append(item)
-    return sorted(scored, key=lambda i: -i["_score"])
+    """Fuzzy-matched cards, right season first, best title first."""
+    return season_first(anime, scored_matches(anime, items))

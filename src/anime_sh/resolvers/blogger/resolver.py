@@ -26,10 +26,12 @@ from __future__ import annotations
 
 import html
 import re
+from urllib.parse import urlsplit
 
 from ...domain.errors import ResolverError
 from ...domain.models import Quality, Stream, StreamCandidate, StreamKind
 from ...infra.http import HttpClient, HttpError
+from .._hosts import host_in, hostname
 
 AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:150.0) Gecko/20100101 Firefox/150.0"
 
@@ -107,9 +109,10 @@ class BloggerResolver:
 
     def handles(self, candidate: StreamCandidate) -> bool:
         url = candidate.url.lower()
-        return "blogger.com/video.g" in url or (
-            "/player/?" in url and "source=blogger" in url
-        )
+        if host_in(url, "blogger.com"):
+            return urlsplit(url).path.startswith("/video.g")
+        # zorotv's wrapper page: any host, ``/player/?source=blogger&url=…``.
+        return bool(hostname(url)) and "/player/?" in url and "source=blogger" in url
 
     async def resolve(self, candidate: StreamCandidate) -> list[Stream]:
         try:

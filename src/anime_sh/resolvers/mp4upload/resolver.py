@@ -10,8 +10,9 @@ from __future__ import annotations
 import re
 
 from ...domain.errors import ResolverError
-from ...domain.models import Stream, StreamCandidate, StreamKind, Quality
+from ...domain.models import Quality, Stream, StreamCandidate, StreamKind
 from ...infra.http import HttpClient, HttpError
+from .._hosts import host_in
 
 AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:150.0) Gecko/20100101 Firefox/150.0"
 REFERER = "https://youtu-chan.com"
@@ -32,7 +33,7 @@ class Mp4UploadResolver:
         await self._http.aclose()
 
     def handles(self, candidate: StreamCandidate) -> bool:
-        return "mp4upload.com" in candidate.url
+        return host_in(candidate.url, "mp4upload.com")
 
     async def resolve(self, candidate: StreamCandidate) -> list[Stream]:
         try:
