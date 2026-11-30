@@ -16,7 +16,7 @@ async def test_notify_does_not_parse_markup_from_messages():
     app, _ = _make_app()
     async with app.run_test() as pilot:
         await pilot.pause()
-        app._recent_toast = ("", 0.0)
+        app._live_toasts.clear()
         app.notify("boom [/x] unbalanced")
         app.notify("[Oshi no Ko]: no source worked")
         await pilot.pause()
@@ -32,7 +32,28 @@ async def test_notify_still_allows_explicit_markup():
     app, _ = _make_app()
     async with app.run_test() as pilot:
         await pilot.pause()
-        app._recent_toast = ("", 0.0)
+        app._live_toasts.clear()
         app.notify("[b]bold[/b]", markup=True)
         await pilot.pause()
         assert list(app._notifications)[-1].markup is True
+
+
+async def test_a_repeat_is_only_dropped_while_the_first_toast_is_on_screen():
+    """The old fixed 8 s window outlived the 3-5 s toast, so a retry that failed
+    the same way a few seconds after the first toast faded showed nothing."""
+    app, _ = _make_app()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app._live_toasts.clear()
+        before = len(app._notifications)
+
+        app.notify("Episode 5: nothing played", timeout=3)
+        app.notify("Episode 5: nothing played", timeout=3)  # still showing
+        await pilot.pause()
+        assert len(app._notifications) == before + 1
+
+        # The first toast has left the screen: the same failure is news again.
+        app._live_toasts["Episode 5: nothing played"] = 0.0
+        app.notify("Episode 5: nothing played", timeout=3)
+        await pilot.pause()
+        assert len(app._notifications) == before + 2

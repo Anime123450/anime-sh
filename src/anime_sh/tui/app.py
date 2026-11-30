@@ -80,7 +80,11 @@ class AnimeShApp(App):
     # A repeated failure is one fact, not two. A rate limit hit by the seasonal
     # load and again by whatever you typed next stacked two identical toasts over
     # the list, hiding the rows behind an error you had already read.
-    _REPEAT_TOAST_WINDOW_S = 8.0
+    #
+    # "Repeated" means *the same toast is still on screen*, not "within N
+    # seconds". A fixed window longer than the toast swallowed the second
+    # failure of a retry after the first had already faded: Enter, nothing.
+    _TOAST_TIMEOUT_S = 5.0  # Textual's own default when a caller gives none
 
     def __init__(
         self, services: TuiServices, *, theme: str = "sakura",
@@ -93,7 +97,8 @@ class AnimeShApp(App):
         # hardcoded SUB — so setting it to "dub" changed `anime play` and left
         # the screen you actually watch from subbed.
         self.audio = audio
-        self._recent_toast: tuple[str, float] = ("", 0.0)
+        # message -> monotonic time its toast leaves the screen
+        self._live_toasts: dict[str, float] = {}
 
     def notify(self, message: str, **kwargs):  # type: ignore[override]
         """Drop a toast identical to one still on screen from moments ago.
@@ -104,11 +109,14 @@ class AnimeShApp(App):
         style tag and vanished. Nothing here sends markup on purpose.
         """
         kwargs.setdefault("markup", False)
-        last, when = self._recent_toast
         now = monotonic()
-        if message == last and now - when < self._REPEAT_TOAST_WINDOW_S:
+        self._live_toasts = {m: t for m, t in self._live_toasts.items() if t > now}
+        if message in self._live_toasts:
             return None
-        self._recent_toast = (message, now)
+        timeout = kwargs.get("timeout")
+        if timeout is None:
+            timeout = self._TOAST_TIMEOUT_S
+        self._live_toasts[message] = now + timeout
         return super().notify(message, **kwargs)
 
     def get_default_screen(self) -> Screen:
