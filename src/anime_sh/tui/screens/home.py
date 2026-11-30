@@ -59,6 +59,7 @@ from ..format import (
     hero_facts_markup,
     search_caption,
 )
+from ..guard import guarded
 from ..preview import render as preview_render
 from ..shell import (
     SECTIONS,
@@ -778,6 +779,7 @@ class HomeScreen(Screen):
         return self.__dict__.setdefault("_banners", BoundedCache(64))
 
     @work(group="banner", exclusive=True)
+    @guarded("decoration", toast=False)
     async def _fetch_banner(self, anime) -> None:
         banners = self._banner_cache()
         aid = anime.id.anilist
@@ -806,6 +808,7 @@ class HomeScreen(Screen):
             self._paint_hero()
 
     @work(group="banner-draw", exclusive=True)
+    @guarded("decoration", toast=False)
     async def _show_banner(self, aid: int, data: bytes | None) -> None:
         """Draw the banner for show ``aid`` if it is still the one in the hero.
 
@@ -908,6 +911,7 @@ class HomeScreen(Screen):
             self._fetch_covers(missing)
 
     @work(group="covers")
+    @guarded("decoration", toast=False)
     async def _fetch_covers(self, wanted: list[tuple[int, str]]) -> None:
         """Fetch the covers not yet on disk, a few at a time."""
         gate = asyncio.Semaphore(self._COVER_GATE)
@@ -1238,6 +1242,7 @@ class HomeScreen(Screen):
     # AniList sync
     # ------------------------------------------------------------------ #
     @work(exclusive=True, group="autosync")
+    @guarded("Auto-sync failed")
     async def _auto_sync(self) -> None:
         """Pull the linked AniList list on launch so Continue Watching reflects
         progress made on other devices. Best-effort: no linked account, or any
@@ -1414,6 +1419,7 @@ class HomeScreen(Screen):
         return {a.id.anilist: a for a in results if a is not None}
 
     @work(exclusive=True, group="favorites")
+    @guarded("Couldn't load favorites")
     async def _load_favorites(self) -> None:
         try:
             items = await self.app.services.library.favorites()
@@ -1423,6 +1429,7 @@ class HomeScreen(Screen):
         await self._fill_shelf(SECTIONS[2], built)
 
     @work(exclusive=True, group="airing")
+    @guarded("Couldn't load the airing schedule")
     async def _load_airing(self) -> None:
         """Every episode airing on the user's calendar day, in air-time order.
 
@@ -1463,6 +1470,7 @@ class HomeScreen(Screen):
                 shelf.scroll_to_widget(shelf.cards[upcoming], animate=False)
 
     @work(exclusive=True, group="seasonal")
+    @guarded("Couldn't load this season")
     async def _load_seasonal(self) -> None:
         season, year = _current_season()
         sec = SECTIONS[3]
@@ -1482,6 +1490,7 @@ class HomeScreen(Screen):
         self._hide_seasonal_duplicates()
 
     @work(exclusive=True, group="trending")
+    @guarded("Couldn't load trending")
     async def _load_trending(self) -> None:
         sec = SECTIONS[4]
         try:
@@ -1538,6 +1547,7 @@ class HomeScreen(Screen):
         self._debounce = self.set_timer(0.3, lambda: self._run_search(query))
 
     @work(exclusive=True, group="search")
+    @guarded("Search failed")
     async def _run_search(self, query: str) -> None:
         try:
             results = await self.app.services.search.search(query, limit=25)

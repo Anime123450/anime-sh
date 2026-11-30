@@ -9,6 +9,7 @@ from textual.screen import Screen
 from textual.widgets import Label, ListItem, ListView, LoadingIndicator, Static
 
 from ...domain.models import Anime
+from ..guard import guarded
 from ..shell import ActionBar, TopBar, spaced
 
 
@@ -125,6 +126,7 @@ class WatchOrderScreen(Screen):
         self._load_relations()
 
     @work(exclusive=True, group="watch-order")
+    @guarded("Couldn't load the watch order")
     async def _load_relations(self) -> None:
         status = self.query_one("#watch-order-status", Static)
         try:
