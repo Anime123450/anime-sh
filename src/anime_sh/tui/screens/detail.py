@@ -208,6 +208,13 @@ class DetailScreen(Screen):
         self.audio = audio  # local fallback; None means app playback preference
         self._numbers: list[float] = []
         self._available: set[float] | None = None
+        # What we know about the sources, which the list alone cannot say:
+        #   checking   nobody has answered yet
+        #   listed     at least one source lists episodes (``_available``)
+        #   empty      the sources answered and list none
+        #   failed     the check itself blew up
+        #   unreleased nothing has aired, so there was nothing to ask
+        self._avail_state = "checking"
         # _render_episodes is called from several worker groups (episodes, play,
         # marks); serialize them so a clear+append from one can't interleave with
         # another and double the list (seen after a series auto-completes).
@@ -264,7 +271,13 @@ class DetailScreen(Screen):
         if self._numbers:
             self._relayout_episodes()
 
-    @work(exclusive=True, group="episodes")
+    # Its own group. It used to share "episodes" with `_populate_episodes`, and
+    # an exclusive group cancels the worker already in it: resizing the window
+    # (or pressing v) while the sources were still answering killed the
+    # populate, so the list stayed at AniList's planned count with every
+    # episode looking playable. Renders already serialise on `_render_lock`
+    # and a newer one supersedes an older, so the two can safely overlap.
+    @work(exclusive=True, group="relayout")
     async def _relayout_episodes(self) -> None:
         await self._render_episodes(self._numbers, available=self._available)
 
@@ -603,6 +616,8 @@ class DetailScreen(Screen):
         #   1. instant render from AniList's planned count (+ watched marks)
         #   2. enrich to full, fresh metadata (synopsis / airing / studio / score)
         #   3. refine to what the provider actually has, with air countdowns
+        self._avail_state = "checking"
+        self._refresh_subtitle(None)
         await self._load_marks()
         count = self.anime.episode_count or 0
         await self._render_episodes([float(n) for n in range(1, count + 1)] or [1.0])
@@ -617,7 +632,11 @@ class DetailScreen(Screen):
         # their match is the previous season, which is how Slime 4th Season
         # Part 3 (2027) listed 24 playable episodes.
         released = self.anime.has_released()
-        available = await self._available_episodes() if released else []
+        if released:
+            available = await self._available_episodes()
+        else:
+            self._avail_state = "unreleased"
+            available = []
         planned = self.anime.episode_count or 0
         numbers = sorted({float(n) for n in range(1, planned + 1)}
                          | set(available or []) | self._upcoming_numbers(planned))
@@ -626,6 +645,12 @@ class DetailScreen(Screen):
             available=set(available) if available or not released else None,
         )
         self._refresh_subtitle(available)
+        if self._avail_state == "failed":
+            self.notify(
+                "Couldn't check which episodes the sources have. "
+                "Enter still tries; s picks a source.",
+                severity="warning", timeout=8,
+            )
 
     def _upcoming_numbers(self, planned: int) -> set[float]:
         """Episodes still to air that belong on the list.
@@ -656,14 +681,23 @@ class DetailScreen(Screen):
             return None
 
     async def _available_episodes(self) -> list[float] | None:
+        """Episodes the source(s) list; None when the check itself failed.
+
+        Sets ``_avail_state`` so "failed" and "listed nothing" (both used to
+        look like "everything is fine") are told apart.
+        """
         try:
-            return await self.app.services.playback.available_episodes(
+            found = await self.app.services.playback.available_episodes(
                 self.anime,
                 audio=self.audio or getattr(self.app, "audio", Audio.SUB),
                 source=self.source,
             )
-        except Exception:
+        except Exception as e:
+            log.debug("availability check failed: %s", e)
+            self._avail_state = "failed"
             return None
+        self._avail_state = "listed" if found else "empty"
+        return found
 
     async def _load_marks(self) -> None:
         """Compute the watch state from the library.
@@ -915,15 +949,24 @@ class DetailScreen(Screen):
             pass
 
     def _refresh_subtitle(self, available: list[float] | None) -> None:
-        if available:
+        state = self._avail_state
+        if state == "listed" and available:
             src = f" · {self.source.provider}" if self.source else ""
             planned = self.anime.episode_count
             of = f"/{planned}" if planned else ""
             self.sub_title = f"{len(available)}{of} episodes available{src}"
-            # The bar is painted once on mount, before any source has answered,
-            # so without this it kept saying "12 episodes planned" long after it
-            # knew how many were actually there.
-            self._paint_shell()
+        elif state == "checking":
+            self.sub_title = "checking sources…"
+        elif state == "empty":
+            self.sub_title = "no source lists episodes yet · Enter tries anyway"
+        elif state == "failed":
+            self.sub_title = "couldn't check the sources · Enter tries anyway"
+        else:
+            return
+        # The bar is painted once on mount, before any source has answered, so
+        # without this it kept saying "12 episodes planned" long after it knew
+        # how many were actually there.
+        self._paint_shell()
 
     def _refresh_header(self) -> None:
         try:
@@ -936,14 +979,31 @@ class DetailScreen(Screen):
         item = event.item
         if isinstance(item, EpisodeItem):
             if not item.available:
+                if not self._aired_but_unlisted(item.number):
+                    self.notify(
+                        f"Episode {item.number:g} isn't available yet.",
+                        severity="warning",
+                    )
+                    return
+                # It has aired; the source just doesn't list it. Lists lag (and
+                # the walk tries every provider, not only this one), so say so
+                # and try rather than refuse an episode that may well play.
                 self.notify(
-                    f"Episode {item.number:g} isn't available yet.",
-                    severity="warning",
+                    f"Episode {item.number:g} isn't listed by "
+                    f"{self.source.provider if self.source else 'the sources'}"
+                    " — trying anyway…",
+                    severity="warning", timeout=4,
                 )
-                return
             self._play(item.number)
         elif isinstance(item, FranchiseItem):
             self.app.push_screen(DetailScreen(item.entry.anime))
+
+    def _aired_but_unlisted(self, number: float) -> bool:
+        """An episode that is out but absent from the source's list (TUI-11)."""
+        if not self.anime.has_released() or episode_air_label(self.anime, number):
+            return False
+        through = self.anime.aired_through()
+        return through is None or number <= through
 
     def action_mark_watched(self) -> None:
         try:
