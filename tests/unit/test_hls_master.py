@@ -116,6 +116,28 @@ def test_mpv_gets_the_audio_track_as_an_audio_file():
     assert args[-1] == SPLIT.url
 
 
+def test_mpv_seeks_precisely_when_the_audio_is_a_separate_file():
+    """Seeking back 5 s played up to 4 s of video with no sound (2026-11-30).
+
+    mpv seeks an --audio-file on its own demuxer: video restarts at the keyframe
+    before the target, the audio exactly at the target, and mpv holds the audio
+    back until the video catches up. Measured on AniZone (Kaiju No. 8 e3, ten
+    `seek -5`s): a 0.4-4.0 s silent gap, mean 1.9 s. With --hr-seek=yes the
+    video decodes up to the target too, and the gap was 0 on every seek.
+    """
+    args = MpvPlayer()._build_args("mpv", SPLIT, "t", 0, "/tmp/s")
+    assert "--hr-seek=yes" in args
+    # A default, not a mandate: player.args comes later and still wins.
+    custom = MpvPlayer(extra_args=["--hr-seek=default"])._build_args("mpv", SPLIT, "t", 0, "/tmp/s")
+    assert custom.index("--hr-seek=yes") < custom.index("--hr-seek=default")
+
+
+def test_mpv_keeps_fast_keyframe_seeks_when_the_audio_is_muxed():
+    muxed = Stream(url="https://cdn.example/1080/index.m3u8", kind=StreamKind.HLS)
+    args = MpvPlayer()._build_args("mpv", muxed, "t", 0, "/tmp/s")
+    assert not any(a.startswith("--hr-seek") for a in args)
+
+
 def test_vlc_gets_the_audio_track_as_an_input_slave():
     vlc = VlcPlayer("vlc", spawn=None, client_factory=None, pick_port=lambda: 1)
     argv = vlc._argv(SPLIT, "t", 0, 1, "pw")
