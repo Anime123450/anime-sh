@@ -23,7 +23,7 @@ from textual.containers import Container, Horizontal, Vertical, VerticalScroll
 from textual.screen import Screen
 from textual.widgets import Label, ListView, Static
 
-from ...domain.errors import NoStreamsFound, PlayerUnavailable
+from ...domain.errors import NoDubAvailable, NoStreamsFound, PlayerUnavailable
 from ...domain.models import Anime, Audio
 from ..coverart import (
     fetch_cover,
@@ -85,6 +85,28 @@ def series_line(watched: int, total: int | None, ep_minutes: int | None = None) 
         tail += f" · ~{_human_duration(left * ep_minutes)}"
     return (f"{progress_bar(watched / total, 10, color='$primary')}  "
             f"[b]{watched} of {total} watched[/b] [dim]· {tail}[/dim]")
+
+
+#: How long a failed-playback toast stays: long enough to read what was tried.
+_FAILURE_TOAST_S = 15
+
+#: Always shown with a playback failure, so the way forward is never a guess.
+_RETRY_HINT = "s pick source · Enter retry"
+
+
+def failure_text(number: float, error: NoStreamsFound) -> str:
+    """The toast for an episode that would not play: why, what was tried, and
+    what to press. Plain text (the app's ``notify`` does not parse markup).
+
+    The service's own message already names the show and, for an exhausted
+    walk, what was tried; the attempt summary is added only when it is not
+    already there, so nothing is said twice.
+    """
+    text = str(error).strip() or "nothing played"
+    tried = error.summary()
+    if tried and tried not in text:
+        text += f"\nTried: {tried}"
+    return f"Episode {number:g}: {text}\n{_RETRY_HINT}"
 
 
 class DetailScreen(Screen):
@@ -1007,14 +1029,14 @@ class DetailScreen(Screen):
                 source=self.source,
             )
         except NoStreamsFound as e:
-            # The service distinguishes "this source doesn't list the episode"
-            # from "it listed it but nothing would play" — surface that instead
-            # of flattening both into a generic miss, which hides the real cause.
-            hint = " Press s to pick another source." if self.source else ""
-            self.notify(f"Episode {number:g}: {e}{hint}", severity="error")
-            if self._effective_audio() is Audio.DUB and self.source is None:
-                # No dub anywhere. The picker is where "Switch to Sub for this
-                # title only" lives, so open it rather than leave a dead end.
+            self.notify(
+                failure_text(number, e), severity="error",
+                timeout=_FAILURE_TOAST_S,
+            )
+            # Only "no dub anywhere" is solved by the picker (it is where
+            # "Switch to Sub for this title only" lives). Every other failure
+            # leaves you here with the hint, so Enter retries.
+            if isinstance(e, NoDubAvailable) and self.source is None:
                 self.action_pick_source()
         except PlayerUnavailable as e:
             if "vlc" in str(e).lower():
