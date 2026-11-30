@@ -103,7 +103,7 @@ async def test_doctor_style_open_reports_corruption_and_leaves_the_file(migratio
 async def test_doctor_database_check_is_not_ok_for_a_corrupt_file(
     migrations, tmp_path, monkeypatch
 ):
-    import anime_sh.cli.doctor as doctor
+    from anime_sh.cli import doctor
 
     user = tmp_path / "anime.db"
     _make_corrupt(user)
