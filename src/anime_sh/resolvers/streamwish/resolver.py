@@ -12,6 +12,7 @@ from __future__ import annotations
 from ...domain.errors import ResolverError
 from ...domain.models import Quality, Stream, StreamCandidate, StreamKind
 from ...infra.http import HttpClient, HttpError
+from .._hosts import host_brand
 from ..packed import extract_hls
 
 AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:150.0) Gecko/20100101 Firefox/150.0"
@@ -39,7 +40,7 @@ class StreamwishResolver:
 
     def handles(self, candidate: StreamCandidate) -> bool:
         url = candidate.url.lower()
-        if any(d in url for d in _DOMAINS):
+        if host_brand(url, *_DOMAINS):
             return True
         name = (candidate.host or "").lower()
         return any(name == h or name.startswith(h + "-") for h in _NAME_HINTS)

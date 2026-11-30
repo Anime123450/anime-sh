@@ -19,6 +19,19 @@ honest:
 
 Then the player plays the first stream that *actually plays* — skipping anything
 that resolves but won't start — instead of freezing. Unit-tested against fakes.
+
+The walk never stops while a provider is left, and always says what it tried:
+
+* Providers are asked in tiers (:meth:`ProviderManager.source_tiers`): the top
+  ``providers.parallel`` first, then every other one, then the ones whose
+  breaker is open. A later tier is only contacted when the earlier ones played
+  nothing.
+* Every failed step -- no episode, episode list down, no hosts, nothing
+  resolved, player error, no first frame, duplicate stream -- becomes a
+  :class:`PlaybackAttempt` on the :class:`NoStreamsFound` that ends the walk, with
+  a ``reason`` the UI can act on.
+* A provider is credited with a playable stream only when the player confirms a
+  first frame. Resolving a URL proves nothing about it.
 """
 
 from __future__ import annotations
@@ -27,12 +40,21 @@ import asyncio
 import contextlib
 import logging
 import time
+from collections.abc import AsyncGenerator
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Callable
 
-from ..domain.errors import NoStreamsFound, PlayerError, PlayerUnavailable, ResolverError
+from ..domain.errors import (
+    NoDubAvailable,
+    NoStreamsFound,
+    PlaybackAttempt,
+    PlayerError,
+    PlayerUnavailable,
+    ResolverError,
+)
+from ..domain.events import PlaybackEvent
 from ..domain.models import (
     Anime,
     Audio,
@@ -44,7 +66,15 @@ from ..domain.models import (
     StreamKind,
     WatchProgress,
 )
-from ..domain.ports import DownloadStore, Library, Player, Resolver, Tracker
+from ..domain.hls import split_master
+from ..domain.ports import (
+    DownloadStore,
+    Library,
+    Player,
+    PlaylistFetcher,
+    Resolver,
+    Tracker,
+)
 from ..domain.ranking import pick_stream
 from .providers import ProviderManager
 
@@ -56,12 +86,25 @@ _COMPLETE_FRACTION = 0.9
 _MAX_STREAM_ATTEMPTS = 8
 # How long to wait for a stream to actually start playing before abandoning it.
 _CONFIRM_TIMEOUT_S = 25.0
-# How long to let one resolver work on one candidate before abandoning it — a
-# blocked/dead host (e.g. an ISP-blocked embed) must not stall the whole walk.
+# How long to let one candidate host spend resolving *and* being probed before
+# abandoning it — one deadline for the pair, so a host whose embed answers fast
+# and whose CDN probe hangs cannot hold the walk for 10 s plus the probe's own.
+# A blocked/dead host (e.g. an ISP-blocked embed) must not stall the whole walk.
 _RESOLVE_TIMEOUT_S = 10.0
+# When a host finishes while a better-ranked one is still in flight, wait this
+# long for the better one before settling for what is ready. Short: it only
+# decides between two hosts that are both about to work.
+_RANK_GRACE_S = 0.5
+# The one extra try when every stream the player was handed failed to start:
+# the same best stream, given long enough for a slow-starting HLS (megaplay's
+# first fetch has taken 13-46 s) that a 25 s window cut off.
+_LAST_RESORT_CONFIRM_S = 60.0
 # How many of a provider's candidate hosts to resolve at once. Racing them means
 # one slow/dead embed no longer blocks the hosts behind it in line.
 _RESOLVE_CONCURRENCY = 4
+# How long to spend reading an HLS master before giving up on narrowing it and
+# handing the player the master as-is (slow to start, but it plays).
+_MASTER_FETCH_TIMEOUT_S = 6.0
 # Recorded as the "provider" for an episode played off the disk, so history and
 # `anime stats` can tell the two apart rather than crediting whichever provider
 # happened to fetch it originally.
@@ -108,6 +151,20 @@ _ACTIVE: "ContextVar[tuple[object, PlaybackSettings] | None]" = ContextVar(
 )
 
 
+@dataclass(slots=True)
+class _Walk:
+    """What one fallback walk has seen -- shared by the candidate walk and the
+    play loop, and turned into a :class:`NoStreamsFound` if nothing plays."""
+
+    episode: float
+    attempts: list[PlaybackAttempt] = field(default_factory=list)
+    matched: set[str] = field(default_factory=set)       # providers with the show
+    listed: set[str] = field(default_factory=set)        # ...that list this episode
+    list_failed: set[str] = field(default_factory=set)   # ...whose list errored
+    seen: set[tuple[str, str | None]] = field(default_factory=set)  # (url, audio_url)
+    charged: set[str] = field(default_factory=set)       # breaker failure recorded
+
+
 class PlaybackService:
     def __init__(
         self,
@@ -128,8 +185,12 @@ class PlaybackService:
         prefer_local: bool = True,
         tracker: "Tracker | None" = None,
         on_event: "Callable[[str], None] | None" = None,
+        playlists: "PlaylistFetcher | None" = None,
     ) -> None:
         self._providers = providers
+        # Optional: reads an HLS master so a multi-audio one can be narrowed to
+        # one variant + one audio track before the player sees it.
+        self._playlists = playlists
         self._downloads = downloads
         # An episode already on this disk beats anything on the internet. Off
         # only when the caller explicitly asked to stream (`anime play --stream`)
@@ -212,7 +273,9 @@ class PlaybackService:
             except Exception as e:
                 # A hand-broken config file must not stop playback.
                 log.warning("couldn't read settings, using launch settings: %s", e)
-                self._notify("Couldn't read your settings — using the ones from launch.")
+                self._emit(
+                    "Couldn't read your settings — using the ones from launch.", "warning"
+                )
         token = _ACTIVE.set((self, settings))
         try:
             yield settings
@@ -250,9 +313,17 @@ class PlaybackService:
         """Late-bind the status hook — the CLI/TUI attach after construction."""
         self._notify = on_event or (lambda _msg: None)
 
+    def _emit(self, message: str, kind: str = "status", episode: float | None = None) -> None:
+        """Report progress as a typed event (a ``str`` that knows its kind), so a
+        UI can tell \"trying megaplay\" from \"episode finished\"."""
+        try:
+            self._notify(PlaybackEvent(message, kind, episode))
+        except Exception as e:  # a broken status hook must never cost the episode  # noqa: BLE001
+            log.debug("status hook failed: %s", e)
+
     async def resolve(
         self, anime: Anime, episode_number: float, *, audio: Audio = Audio.SUB,
-        source: "SourceOption | None" = None, allow_local: bool = False,
+        source: SourceOption | None = None, allow_local: bool = False,
     ) -> ResolvedPlayback:
         """Resolve the first playable stream for an episode (for --json /
         downloads). ``play`` uses the full candidate stream, trying each until
@@ -260,19 +331,26 @@ class PlaybackService:
 
         ``allow_local`` defaults to False because the download path calls this:
         handing it a local file would make ffmpeg read and write the same path.
+
+        Never credits a provider with playing anything: a resolved URL is not a
+        played stream, and this path never plays one. (Failures it *sees* -- a
+        provider with no hosts, nothing resolving -- are still real evidence and
+        are recorded.)
         """
         with self._session():
             progress = await self._library.get_progress(anime.id, episode_number)
             resume_s = progress.position_s if progress and not progress.completed else 0
             refs = [source.ref()] if source else None
-            async for episode, stream, _provider, _host in self._candidate_streams(
-                anime, episode_number, audio, refs, allow_local=allow_local
-            ):
-                return ResolvedPlayback(episode, stream, resume_s)
-        raise NoStreamsFound(
-            f"no source resolved a stream for {anime.title.preferred!r} "
-            f"ep {episode_number:g}"
-        )
+            walk = _Walk(episode=episode_number)
+            async with contextlib.aclosing(
+                self._candidate_streams(
+                    anime, episode_number, audio, refs,
+                    allow_local=allow_local, walk=walk,
+                )
+            ) as streams:
+                async for episode, stream, _provider, _host in streams:
+                    return ResolvedPlayback(episode, stream, resume_s)
+        raise self._no_streams(anime, episode_number, audio, walk, pinned=source is not None)
 
     async def list_sources(self, anime: Anime, *, audio: Audio = Audio.SUB):
         """All matching provider entries for the source picker."""
@@ -282,18 +360,23 @@ class PlaybackService:
 
     async def _candidate_streams(
         self, anime: Anime, episode_number: float, audio: Audio, refs=None,
-        *, allow_local: bool = False,
+        *, allow_local: bool = False, walk: _Walk | None = None,
     ):
         """Yield ``(episode, stream, provider, host)`` for every host that
-        resolves to a live stream. Uses the given provider refs (a chosen
-        source), or fans out across all matched providers in priority order — the
-        pool the player walks looking for the first one that *plays*.
+        resolves to a live, not-yet-seen stream. Uses the given provider refs (a
+        chosen source), or walks every provider in tiers -- the pool the player
+        works through looking for the first one that *plays*.
 
-        Within a provider the candidate hosts are resolved concurrently, but the
-        results are still yielded in the provider's own preference order, so the
-        consumer sees best-first while a slow/dead host no longer blocks the ones
-        behind it. Providers themselves stay lazy: a later provider is only
-        touched if the earlier ones yield nothing playable."""
+        Within a provider the candidate hosts are resolved concurrently and the
+        best-ranked *finished* stream is yielded, so a slow host never blocks a
+        fast one behind it. Providers themselves stay lazy: a later provider
+        (and a later tier) is only touched if the earlier ones yield nothing that
+        plays.
+
+        ``walk`` collects an attempt for every step that went nowhere. This
+        generator never raises "nothing worked" itself -- its consumer knows
+        whether anything *played* -- only "not released yet".
+        """
         # A finished download is the best candidate there is: no provider
         # fan-out, no resolver, no CDN that might be dead by now -- and it works
         # with no network at all. Downloads were write-only before this: you
@@ -310,41 +393,162 @@ class PlaybackService:
         #
         # Skipped when the caller pinned a source, because choosing a provider
         # from the picker is an explicit request for *that* provider.
+        walk = walk if walk is not None else _Walk(episode=episode_number)
         if not anime.has_released():
             # Checked first: a provider match here is the previous season, and
             # playing it would record the progress against the new one.
             raise NoStreamsFound(
-                f"{anime.title.preferred!r} has not been released yet"
+                f"{anime.title.preferred!r} has not been released yet",
+                reason="unreleased",
             )
         if allow_local and refs is None and self._prefer_local:
             local = await self._local_candidate(anime, episode_number, audio)
             if local is not None:
                 yield local
 
-        if refs is None:
-            refs = await self._providers.resolve_sources(anime, audio)
-        if not refs:
-            raise NoStreamsFound(f"no provider has {anime.title.preferred!r}")
-        for ref in refs:
-            episodes = await self._episodes(ref, anime.id)
-            episode = _find_episode(episodes, episode_number)
-            if episode is None:
-                continue
-            candidates = await self._providers.candidates_for(episode)
-            # Tell the breaker how this provider actually did. Matching was the
-            # only signal it ever got, so one whose hosts had all gone dead
-            # stayed healthy and kept being tried first on every play.
-            produced = False
-            async for stream, host in self._resolve_candidates(candidates):
-                if not produced:
-                    produced = True
-                    # Recorded before the yield: the consumer stops here the
-                    # moment it has something to play, and anything after the
-                    # loop would never run on the one path that matters.
-                    await self._record_playback(ref.provider, playable=True)
+        async with contextlib.aclosing(self._ref_tiers(anime, audio, refs)) as tiers:
+            async for tier in tiers:
+                for ref in tier:
+                    walk.matched.add(ref.provider)
+                    async with contextlib.aclosing(
+                        self._walk_ref(ref, anime, episode_number, walk)
+                    ) as items:
+                        async for item in items:
+                            yield item
+
+    async def _ref_tiers(
+        self, anime: Anime, audio: Audio, refs
+    ) -> AsyncGenerator[list[ProviderRef], None]:
+        """Provider refs one tier at a time. A pinned source is its own single
+        tier; a manager that can't tier (old/fake) resolves everything at once."""
+        if refs is not None:
+            yield list(refs)
+            return
+        tiers = getattr(self._providers, "source_tiers", None)
+        if tiers is None:
+            yield list(await self._providers.resolve_sources(anime, audio))
+            return
+        async with contextlib.aclosing(tiers(anime, audio)) as groups:
+            async for group in groups:
+                yield group
+
+    async def _walk_ref(
+        self, ref: ProviderRef, anime: Anime, episode_number: float, walk: _Walk
+    ):
+        """One provider's share of the walk: list episodes, find this one, ask
+        for its hosts, resolve them. Every dead end is an attempt on ``walk``."""
+        try:
+            episodes = await self._episodes_for(ref, anime.id)
+        except Exception as e:  # the walk goes on; this provider just can't say  # noqa: BLE001
+            walk.list_failed.add(ref.provider)
+            self._note(walk, ref.provider, None, "episodes_failed", _why(e))
+            await self._charge(walk, ref.provider)
+            return
+        episode = _find_episode(episodes, episode_number)
+        if episode is None:
+            # A provider that simply doesn't carry the episode is healthy --
+            # otherwise every niche title would trip every breaker.
+            self._note(walk, ref.provider, None, "no_episode")
+            return
+        walk.listed.add(ref.provider)
+        candidates = await self._providers.candidates_for(episode)
+        if not candidates:
+            # It claims the episode and offers nothing to play: that is the
+            # provider being broken (anikoto after 13/09/2026), not a miss.
+            self._note(walk, ref.provider, None, "no_candidates")
+            await self._charge(walk, ref.provider)
+            return
+        resolved_any = False
+        async with contextlib.aclosing(self._resolve_candidates(candidates)) as found:
+            async for stream, host in found:
+                resolved_any = True
+                key = (stream.url, stream.audio_url)
+                if key in walk.seen:
+                    # Two hosts (or providers) that resolve to the same URL are
+                    # one stream: playing it twice costs a full confirm window.
+                    self._note(walk, ref.provider, host, "duplicate")
+                    continue
+                walk.seen.add(key)
                 yield episode, stream, ref.provider, host
-            if not produced and candidates:
-                await self._record_playback(ref.provider, playable=False)
+        if not resolved_any:
+            hosts = ", ".join(dict.fromkeys(c.host for c in candidates))
+            self._note(walk, ref.provider, None, "unresolved", hosts)
+            await self._charge(walk, ref.provider)
+
+    def _note(
+        self, walk: _Walk, provider: str, host: str | None, outcome: str,
+        detail: str = "",
+    ) -> None:
+        """Record one step that went nowhere, and tell the UI the walk moved on."""
+        attempt = PlaybackAttempt(provider, host, outcome, detail)
+        walk.attempts.append(attempt)
+        if outcome == "duplicate":
+            return  # not worth a toast: nothing was lost
+        if outcome == "start_timeout" and host:
+            message = f"{host} didn't play, trying next…"
+        else:
+            message = f"{attempt.label()} — trying next…"
+        self._emit(message, "attempt_failed", walk.episode)
+
+    async def _charge(self, walk: _Walk, provider: str) -> None:
+        """Count a failure against ``provider``'s breaker -- once per walk, so
+        three dead hosts on one provider are one bad play, not three."""
+        if provider == _LOCAL_PROVIDER or provider in walk.charged:
+            return
+        walk.charged.add(provider)
+        await self._record_playback(provider, playable=False)
+
+    async def _started(
+        self, walk: _Walk, anime: Anime, episode_number: float, provider: str, host: str
+    ) -> None:
+        """The player confirmed a first frame: the only thing that proves a
+        provider can play, and so the only thing that credits it."""
+        if provider != _LOCAL_PROVIDER:
+            await self._record_playback(provider, playable=True)
+        self._emit(
+            f"Playing episode {_ep_label(anime, episode_number)} from {host}",
+            "started", episode_number,
+        )
+
+    def _no_streams(
+        self, anime: Anime, episode_number: float, audio: Audio, walk: _Walk,
+        last_player_error: PlayerError | None = None, *, pinned: bool = False,
+    ) -> NoStreamsFound:
+        """The exception that ends a walk, with the reason and what was tried."""
+        title = anime.title.preferred
+        attempts = tuple(walk.attempts)
+        # A pinned source was the user's own pick: "no dub" would send them back
+        # to the picker they just came from.
+        dub = audio is Audio.DUB and not pinned
+        tried_local = any(a.provider == _LOCAL_PROVIDER for a in attempts)
+        if not walk.matched and not tried_local:
+            if dub:
+                return NoDubAvailable(f"no English dub of {title!r} found", attempts=attempts)
+            return NoStreamsFound(
+                f"no provider has {title!r}", reason="no_match", attempts=attempts
+            )
+        if walk.matched and not walk.listed and not walk.list_failed:
+            if dub:
+                return NoDubAvailable(
+                    f"no English dub of {title!r} has episode {episode_number:g}",
+                    attempts=attempts,
+                )
+            return NoStreamsFound(
+                f"{title!r} has no episode {episode_number:g} on "
+                f"{', '.join(sorted(walk.matched))}",
+                reason="no_episode", attempts=attempts,
+            )
+        message = (
+            f"couldn't play {title!r} ep {episode_number:g} — "
+            f"no source worked (your network may be blocking streaming hosts, "
+            f"or the hosts are down)"
+        )
+        tried = NoStreamsFound(attempts=attempts).summary()
+        if tried:
+            message += f"; tried {tried}"
+        if last_player_error:
+            message += f"; last player error: {last_player_error}"
+        return NoStreamsFound(message, reason="exhausted", attempts=attempts)
 
     async def _record_playback(self, provider: str, *, playable: bool) -> None:
         """Best-effort: a bookkeeping failure must never cost you the episode."""
@@ -402,9 +606,16 @@ class PlaybackService:
 
     async def _resolve_candidates(self, candidates: list[StreamCandidate]):
         """Resolve a provider's candidate hosts concurrently (bounded), yielding
-        ``(stream, host)`` for each that produced a live stream — in the
-        candidates' own order. Hosts race, so the first playable one is ready as
-        soon as *any* fast host resolves, not after every slow one ahead of it.
+        ``(stream, host)`` for each that produced a live stream.
+
+        Best-ranked *finished* first: hosts race, and whichever has a usable
+        stream is offered in the candidates' own preference order among those
+        that are ready -- never held behind a slower host that ranks above it.
+        (It used to await the tasks in candidate order, so one host that hung
+        for its whole 10 s deadline delayed a perfectly good one behind it by
+        10 s.) When a better-ranked host is still in flight as the first one
+        finishes, it gets a short grace (``_RANK_GRACE_S``) before the ready
+        one is taken.
 
         Tasks for hosts the consumer never reaches (it stopped at a working
         stream) are cancelled on close, so racing costs no orphaned work."""
@@ -417,11 +628,44 @@ class PlaybackService:
                 return await self._resolve_one(candidate)
 
         tasks = [asyncio.create_task(run(c)) for c in candidates]
-        try:
-            for candidate, task in zip(candidates, tasks):
-                stream = await task
+        rank = {task: i for i, task in enumerate(tasks)}
+        pending: set[asyncio.Task] = set(tasks)
+        ready: dict[int, Stream] = {}
+        graced = False
+        loop = asyncio.get_running_loop()
+
+        def absorb(done: set[asyncio.Task]) -> None:
+            for task in done:
+                if task.cancelled() or task.exception() is not None:
+                    continue  # _resolve_one swallows everything it can recover from
+                stream = task.result()
                 if stream is not None:
-                    yield stream, candidate.host
+                    ready[rank[task]] = stream
+
+        try:
+            while True:
+                if not ready:
+                    if not pending:
+                        return
+                    done, pending = await asyncio.wait(
+                        pending, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    absorb(done)
+                    continue
+                if not graced:
+                    graced = True
+                    until = loop.time() + _RANK_GRACE_S
+                    while pending and any(rank[t] < min(ready) for t in pending):
+                        remaining = until - loop.time()
+                        if remaining <= 0:
+                            break
+                        done, pending = await asyncio.wait(
+                            pending, timeout=remaining,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        absorb(done)
+                best = min(ready)
+                yield ready.pop(best), candidates[best].host
         finally:
             for task in tasks:
                 task.cancel()
@@ -429,18 +673,25 @@ class PlaybackService:
 
     async def _resolve_one(self, candidate: StreamCandidate) -> Stream | None:
         """Resolve one embed candidate to a live, playable stream, or None.
-        Tries each resolver that handles the host (bounded by the per-host
-        resolve timeout) and pre-flights the result so a dead CDN is dropped
-        here rather than bounced off the player."""
+
+        Resolving *and* pre-flighting share one deadline: the probe used to sit
+        outside the timeout, so a host whose embed answered and whose CDN never
+        did stalled the walk for as long as the probe client felt like."""
+        try:
+            async with asyncio.timeout(_RESOLVE_TIMEOUT_S):
+                return await self._resolve_and_probe(candidate)
+        except TimeoutError:
+            # A blocked/dead host must not stall the walk — bound it and move on.
+            log.debug("host %s timed out after %.0fs", candidate.host, _RESOLVE_TIMEOUT_S)
+            return None
+
+    async def _resolve_and_probe(self, candidate: StreamCandidate) -> Stream | None:
         for resolver in self._resolvers:
             if not resolver.handles(candidate):
                 continue
             try:
-                async with asyncio.timeout(_RESOLVE_TIMEOUT_S):
-                    streams = await resolver.resolve(candidate)
-            except (ResolverError, TimeoutError, asyncio.TimeoutError) as e:
-                # A blocked/dead host must not stall the walk — bound it and
-                # move on to the next resolver/host.
+                streams = await resolver.resolve(candidate)
+            except (ResolverError, TimeoutError) as e:
                 log.debug("resolver %s failed on %s: %s", resolver.name, candidate.host, e)
                 continue
             except Exception as e:
@@ -465,6 +716,48 @@ class PlaybackService:
         except Exception as e:  # a probe failure must never block playback
             log.debug("stream probe errored, assuming live: %s", e)
             return True
+
+    async def _single_variant(self, stream: Stream, audio: Audio) -> Stream:
+        """Hand the player one video variant plus one audio track instead of a
+        master playlist that carries separate audio renditions.
+
+        Given such a master, mpv (through ffmpeg) opens and probes every
+        variant and every audio rendition before the first frame. On megaplay
+        (anikoto, hianime) that measured 13-46 s against the 25 s
+        did-it-start window, so a stream that plays fine was killed and the walk
+        ended in "no source worked". One variant plus its audio started in
+        3.3 s. The zoko resolver already did this for its own masters; this
+        does it for every other host, after the proxy rewrite, so obfuscated
+        and XOR-encoded playlists are read already decoded.
+
+        Best-effort: any failure, or a master with audio muxed into the
+        variants (which mpv opens quickly), returns the stream unchanged.
+        """
+        if (
+            self._playlists is None
+            or stream.kind is not StreamKind.HLS
+            or stream.audio_url
+        ):
+            return stream
+        try:
+            async with asyncio.timeout(_MASTER_FETCH_TIMEOUT_S):
+                text = await self._playlists.text(stream.url, dict(stream.headers))
+        except Exception as e:  # never block playback on this
+            log.debug("master fetch failed, playing it as-is: %s", e)
+            return stream
+        # Original-language audio for sub, English for dub. split_master falls
+        # back to the playlist's DEFAULT rendition when the language is absent.
+        prefer = "en" if audio is Audio.DUB else "ja"
+        variants = split_master(text, stream.url, prefer_lang=prefer)
+        if not variants:
+            return stream
+        options = [
+            replace(stream, url=v.url, quality=v.quality, audio_url=v.audio_url)
+            for v in variants
+        ]
+        chosen = pick_stream(options, self._quality) or stream
+        log.debug("narrowed master to %s + separate audio", chosen.quality)
+        return chosen
 
     async def _augment_skips(
         self, stream: Stream, anime: Anime, episode_number: float
@@ -504,7 +797,7 @@ class PlaybackService:
 
     async def play_and_track(
         self, anime: Anime, episode_number: float, *, audio: Audio = Audio.SUB,
-        source: "SourceOption | None" = None,
+        source: SourceOption | None = None,
     ) -> None:
         """Play an episode (persisting progress + history), auto-skipping the
         intro/outro, and — when the episode plays out naturally — rolling on to
@@ -521,11 +814,11 @@ class PlaybackService:
                 if not (self._auto_next and finished and self._has_next(anime, number)):
                     break
                 number += 1
-                self._notify(f"Next episode: {_ep_label(anime, number)}")
+                self._emit(f"Next episode: {_ep_label(anime, number)}", "next_episode", number)
 
     async def _play_episode(
         self, anime: Anime, episode_number: float, *, audio: Audio,
-        source: "SourceOption | None" = None,
+        source: SourceOption | None = None,
     ) -> bool:
         """Play one episode, trying each resolved stream until one actually
         plays (ani-cli-style "first working stream"). Returns True if it played
@@ -534,54 +827,120 @@ class PlaybackService:
         A stream that resolves but won't play (dead host, obfuscated CDN, a
         player that exits on a load error) is skipped and the next is tried,
         with a status line per attempt, so the terminal never just freezes.
+
+        A provider is credited only when the player shows a first frame, and
+        charged (once per walk) when a stream it offered never started. If
+        *every* stream the player was handed simply never started, the best one
+        gets one more try with a much longer window before giving up: a slow
+        HLS start is indistinguishable from a dead one at 25 s.
         """
         progress = await self._library.get_progress(anime.id, episode_number)
         resume_s = progress.position_s if progress and not progress.completed else 0
         await self._library.save_anime(anime)
 
         refs = [source.ref()] if source else None
+        walk = _Walk(episode=episode_number)
         tried = 0
         last_player_error: PlayerError | None = None
-        async for episode, stream, provider, host in self._candidate_streams(
-            anime, episode_number, audio, refs, allow_local=True
-        ):
-            tried += 1
-            self._notify(f"Episode {_ep_label(anime, episode_number)} — trying {host}…")
-            title = _window_title(anime, episode_number)
-            play_stream = (
-                self._stream_proxy.rewrite(stream) if self._stream_proxy else stream
+        # Outcomes of the streams the player was actually handed, and the first
+        # (best-ranked) of them, kept ready for the last-resort retry.
+        handed: list[str] = []
+        best: tuple[str, str, Stream] | None = None
+        title = _window_title(anime, episode_number)
+        async with contextlib.aclosing(
+            self._candidate_streams(
+                anime, episode_number, audio, refs, allow_local=True, walk=walk
             )
-            play_stream = await self._augment_skips(play_stream, anime, episode_number)
-            play_stream = replace(
-                play_stream,
-                preferred_subtitle_language=self._settings().subtitle_language,
+        ) as streams:
+            async for _episode, stream, provider, host in streams:
+                tried += 1
+                self._emit(
+                    f"Episode {_ep_label(anime, episode_number)} — trying {host}…",
+                    "status", episode_number,
+                )
+                play_stream = await self._prepare(stream, audio, anime, episode_number)
+                if best is None:
+                    best = (provider, host, play_stream)
+                try:
+                    handle = await self._player.play(
+                        play_stream, title=title, start_s=resume_s
+                    )
+                except PlayerUnavailable:
+                    raise  # no player at all: another stream won't help
+                except PlayerError as e:  # the player gave up before playback started
+                    log.debug("player failed on %s: %s", host, e)
+                    last_player_error = e
+                    handed.append("player_error")
+                    self._note(walk, provider, host, "player_error", _why(e))
+                    await self._charge(walk, provider)
+                else:
+                    played, last_event = await self._track(
+                        handle, anime, episode_number, provider, play_stream,
+                        on_started=lambda p=provider, h=host: self._started(
+                            walk, anime, episode_number, p, h
+                        ),
+                    )
+                    if played:
+                        return _finished_naturally(last_event)
+                    handed.append("start_timeout")
+                    self._note(
+                        walk, provider, host, "start_timeout",
+                        f"no frame in {_CONFIRM_TIMEOUT_S:g}s",
+                    )
+                    await self._charge(walk, provider)
+                if tried >= _MAX_STREAM_ATTEMPTS:
+                    break
+
+        if best is not None and handed and all(o == "start_timeout" for o in handed):
+            provider, host, play_stream = best
+            self._emit(
+                f"Nothing started in time — giving {host} one more go "
+                f"(up to {_LAST_RESORT_CONFIRM_S:g}s)…",
+                "status", episode_number,
             )
             try:
                 handle = await self._player.play(play_stream, title=title, start_s=resume_s)
             except PlayerUnavailable:
-                raise  # no player at all: another stream won't help
-            except PlayerError as e:  # the player gave up before playback started
-                log.debug("player failed on %s: %s", host, e)
+                raise
+            except PlayerError as e:
                 last_player_error = e
-                continue
+                self._note(walk, provider, host, "player_error", _why(e))
+            else:
+                played, last_event = await self._track(
+                    handle, anime, episode_number, provider, play_stream,
+                    confirm_timeout_s=_LAST_RESORT_CONFIRM_S,
+                    on_started=lambda: self._started(walk, anime, episode_number, provider, host),
+                )
+                if played:
+                    return _finished_naturally(last_event)
+                self._note(
+                    walk, provider, host, "start_timeout",
+                    f"retried: still no frame in {_LAST_RESORT_CONFIRM_S:g}s",
+                )
 
-            played, last_event = await self._track(
-                handle, anime, episode_number, provider, play_stream
-            )
-            if played:
-                return _finished_naturally(last_event)
-            self._notify(f"{host} didn't play, trying next…")
-            if tried >= _MAX_STREAM_ATTEMPTS:
-                break
-
-        raise NoStreamsFound(
-            f"couldn't play {anime.title.preferred!r} ep {episode_number:g} — "
-            f"no source worked (your network may be blocking streaming hosts, "
-            f"or the hosts are down)"
-            + (f"; last player error: {last_player_error}" if last_player_error else "")
+        raise self._no_streams(
+            anime, episode_number, audio, walk, last_player_error,
+            pinned=source is not None,
         )
 
-    async def _track(self, handle, anime, episode_number, provider, stream):
+    async def _prepare(
+        self, stream: Stream, audio: Audio, anime: Anime, episode_number: float
+    ) -> Stream:
+        """Everything done to a resolved stream between "found it" and "hand it
+        to the player": proxy rewrite, HLS narrowing, intro/outro times, the
+        subtitle language."""
+        play_stream = self._stream_proxy.rewrite(stream) if self._stream_proxy else stream
+        play_stream = await self._single_variant(play_stream, audio)
+        play_stream = await self._augment_skips(play_stream, anime, episode_number)
+        return replace(
+            play_stream,
+            preferred_subtitle_language=self._settings().subtitle_language,
+        )
+
+    async def _track(
+        self, handle, anime, episode_number, provider, stream, *,
+        confirm_timeout_s: float | None = None, on_started=None,
+    ):
         """Consume playback events: skip intro/outro, persist progress, and
         record history — but only once playback has actually started. Returns
         ``(played, last_event)`` where ``played`` means a positive position was
@@ -590,6 +949,10 @@ class PlaybackService:
         Until playback is confirmed, each event is awaited with a timeout: a
         host that connects but never actually delivers video (obfuscated CDN,
         stuck buffering) is abandoned instead of hanging the terminal.
+        ``confirm_timeout_s`` overrides how long that wait is (the last-resort
+        retry gives a slow start longer); ``on_started`` is awaited once, the
+        moment the first frame is seen -- not when the episode ends, which may
+        be half an hour (or never, if the user closes the app) later.
         """
         skips = stream.skip_times
         last_saved = 0.0
@@ -600,15 +963,20 @@ class PlaybackService:
         try:
             while True:
                 try:
-                    timeout = None if played else _CONFIRM_TIMEOUT_S
+                    timeout = None if played else (confirm_timeout_s or _CONFIRM_TIMEOUT_S)
                     ev = await asyncio.wait_for(events.__anext__(), timeout)
                 except StopAsyncIteration:
                     break
                 except (asyncio.TimeoutError, TimeoutError):
                     break  # never started playing → give up on this stream
                 last_event = ev
-                if ev.position_s > 0:
+                if ev.position_s > 0 and not played:
                     played = True
+                    if on_started is not None:
+                        try:
+                            await on_started()
+                        except Exception as e:  # bookkeeping must not stop playback  # noqa: BLE001
+                            log.debug("start hook failed: %s", e)
                 now = time.monotonic()
                 if played and (ev.eof or (now - last_saved) >= _SAVE_INTERVAL_S):
                     await self._save(anime, episode_number, ev)
@@ -617,12 +985,12 @@ class PlaybackService:
                     if skips.op.start_s <= ev.position_s < skips.op.end_s:
                         await handle.seek(skips.op.end_s)
                         skipped_op = True
-                        self._notify("Skipped intro")
+                        self._emit("Skipped intro", "skip", episode_number)
                 if not skipped_ed and self._skip_outro and skips and skips.ed:
                     if skips.ed.start_s <= ev.position_s < skips.ed.end_s:
                         await handle.seek(skips.ed.end_s)
                         skipped_ed = True
-                        self._notify("Skipped outro")
+                        self._emit("Skipped outro", "skip", episode_number)
                 if ev.eof:
                     break
         finally:
@@ -638,6 +1006,10 @@ class PlaybackService:
                     seconds_watched=max(last_event.position_s, 0),
                 )
                 if _is_complete(last_event):
+                    self._emit(
+                        f"Finished episode {_ep_label(anime, episode_number)}",
+                        "completed", episode_number,
+                    )
                     await self._sync_progress(anime, episode_number)
         return played, last_event
 
@@ -658,16 +1030,20 @@ class PlaybackService:
                 ),
                 total=anime.episode_count,
             )
-            self._notify(f"Synced to {self._tracker.name}: episode {episode_number:g}")
+            self._emit(
+                f"Synced to {self._tracker.name}: episode {episode_number:g}",
+                "sync", episode_number,
+            )
         except Exception as e:  # pragma: no cover - network best-effort
             log.warning(
                 "AniList progress sync failed; completed progress remains local: %s", e
             )
             if not self._tracker_push_warned:
                 self._tracker_push_warned = True
-                self._notify(
+                self._emit(
                     "AniList sync failed; progress is saved locally. Reconnect with "
-                    "`anime auth login` if needed, then retry with `anime sync push`."
+                    "`anime auth login` if needed, then retry with `anime sync push`.",
+                    "warning", episode_number,
                 )
 
     def _has_next(self, anime: Anime, number: float) -> bool:
@@ -690,7 +1066,7 @@ class PlaybackService:
 
     async def available_episodes(
         self, anime: Anime, *, audio: Audio = Audio.SUB,
-        source: "SourceOption | None" = None,
+        source: SourceOption | None = None,
     ) -> list[float]:
         """Episode numbers actually available — for one chosen source, or the
         union across providers. For an airing series this is usually fewer than
@@ -699,12 +1075,12 @@ class PlaybackService:
         # an announced sequel's search lands on the season before it.
         if not anime.has_released():
             return []
+        # Every usable provider, not just the first tier: an episode one of the
+        # last providers carries is still an episode you can watch. Asked at
+        # once -- each has its own deadline -- so more providers is not slower.
         refs = [source.ref()] if source else await self._providers.resolve_sources(anime, audio)
-        numbers: set[float] = set()
-        for ref in refs:
-            for episode in await self._episodes(ref, anime.id):
-                numbers.add(episode.number)
-        return sorted(numbers)
+        lists = await asyncio.gather(*(self._episodes(ref, anime.id) for ref in refs))
+        return sorted({episode.number for episodes in lists for episode in episodes})
 
     async def _save(self, anime: Anime, episode_number: float, ev) -> None:
         duration = max(ev.duration_s, 0)
@@ -720,15 +1096,23 @@ class PlaybackService:
             )
         )
 
+    async def _episodes_for(self, ref, anime_id) -> list[Episode]:
+        """A provider's episodes within its deadline; raises when it can't say."""
+        return await self._providers.episodes_for(ref, anime_id)
+
     async def _episodes(self, ref, anime_id) -> list[Episode]:
-        provider = self._providers._by_name(ref.provider)
-        if provider is None:
-            return []
+        """Like :meth:`_episodes_for`, but a provider that can't say lists none."""
         try:
-            return await provider.episodes(ref, anime_id)
+            return await self._episodes_for(ref, anime_id)
         except Exception as e:
             log.warning("provider %s episodes failed: %s", ref.provider, e)
             return []
+
+
+def _why(error: BaseException) -> str:
+    """A short, plain reason for an attempt's ``detail`` (never a traceback)."""
+    text = str(error).strip().splitlines()[0] if str(error).strip() else ""
+    return (text or type(error).__name__)[:120]
 
 
 def _ep_label(anime: Anime, number: float) -> str:

@@ -16,6 +16,7 @@ from textual.containers import VerticalScroll
 from textual.screen import Screen
 from textual.widgets import Label, ListView, LoadingIndicator
 
+from ..guard import guarded
 from ..rows import GAP, Row, columns_for, title_target
 from ..shell import ActionBar, TopBar, spaced
 from ..widgets import AnimeItem
@@ -80,6 +81,7 @@ class MyListScreen(Screen):
         self._load()
 
     @work(exclusive=True, group="mylist")
+    @guarded("Couldn't load your list")
     async def _load(self) -> None:
         try:
             entries = await self.app.services.tracker.fetch_list()

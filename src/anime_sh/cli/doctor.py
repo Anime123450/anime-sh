@@ -105,12 +105,6 @@ def _check_cover_art() -> Check:
     launch -- and doing it the same way is the point, since a check that asked a
     different question could not answer this one.
     """
-    from ..tui.coverart import (
-        _terminal_questions_all_answered,
-        graphics_protocol_active,
-        prime_graphics,
-    )
-
     try:
         from PIL import Image  # noqa: F401
     except Exception:
@@ -118,6 +112,23 @@ def _check_cover_art() -> Check:
             "cover art", False,
             "Pillow is missing, so posters are skipped entirely — "
             'reinstall with the tui extra: uv tool install "anime-sh[tui]"',
+        )
+
+    # Importing anything under `anime_sh.tui` pulls in Textual (the package
+    # __init__ builds the app), so on a CLI-only install -- no `tui` extra -- this
+    # import is what fails. Doctor is the command people run when something is
+    # missing; it must say so rather than crash with a traceback.
+    try:
+        from ..tui.coverart import (
+            _terminal_questions_all_answered,
+            graphics_protocol_active,
+            prime_graphics,
+        )
+    except ImportError as e:
+        return Check(
+            "cover art", False,
+            f"the terminal UI is not installed ({e.name or e}), so there are no "
+            'posters — the CLI works without it; add it with: uv tool install "anime-sh[tui]"',
         )
 
     import os
@@ -304,12 +315,19 @@ async def _check_databases() -> Check:
     from ..infra.db.database import Database
 
     try:
-        user = Database(user_db_path(), migrations_dir="migrations")
-        cache = Database(cache_db_path(), migrations_dir="migrations_cache")
-        uv = await user.schema_version()
-        cv = await cache.schema_version()
-        await user.close()
-        await cache.close()
+        # recover=False: opening a damaged file normally rebuilds it (or moves it
+        # aside and starts fresh) and carries on, so this check used to repair
+        # the database as a side effect and then report "user schema v2" -- a
+        # clean bill of health for a file that had just been replaced. Doctor
+        # reports the damage and leaves the file alone.
+        user = Database(user_db_path(), migrations_dir="migrations", recover=False)
+        cache = Database(cache_db_path(), migrations_dir="migrations_cache", recover=False)
+        try:
+            uv = await user.schema_version()
+            cv = await cache.schema_version()
+        finally:
+            await user.close()
+            await cache.close()
         return Check(
             "database",
             True,

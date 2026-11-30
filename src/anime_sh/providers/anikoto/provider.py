@@ -21,7 +21,6 @@ import asyncio
 import html as html_lib
 import logging
 import re
-from difflib import SequenceMatcher
 
 from ...domain.errors import ProviderError, ProviderUnavailable
 from ...domain.models import (
@@ -31,11 +30,10 @@ from ...domain.models import (
     Episode,
     ProviderRef,
     SourceOption,
-    Status,
     StreamCandidate,
 )
 from ...infra.http import CloudflareChallenge, HttpClient, HttpError
-from .._matching import norm, rank_items, scored_matches, search_terms, to_float
+from .._matching import gather_terms, rank_items, scored_matches, to_float
 
 log = logging.getLogger(__name__)
 
@@ -95,15 +93,11 @@ class AnikotoProvider:
         return sources[0].ref() if sources else None
 
     async def find_sources(self, anime: Anime, audio: Audio) -> list[SourceOption]:
-        seen: dict[str, dict] = {}
-        for query in search_terms(anime):
-            html = await self._get_text("/search", {"keyword": query})
-            for item in scored_matches(anime, parse_search(html)):
-                seen.setdefault(item["id"], item)  # dedupe across query terms
-            if seen:
-                break
 
-        ranked = rank_items(anime, list(seen.values()))
+        async def fetch(query: str) -> list[dict]:
+            return parse_search(await self._get_text("/search", {"keyword": query}))
+
+        ranked = rank_items(anime, await gather_terms(anime, fetch))
         if audio is Audio.DUB and ranked:
             # Search cards advertise sub episode counts only. Do not label a
             # result DUB merely because that was requested: verify the episode

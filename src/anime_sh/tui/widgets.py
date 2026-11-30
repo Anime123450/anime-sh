@@ -182,36 +182,65 @@ _SRC_GAP = 2
 _SRC_FIXED = _SRC_PROVIDER_W + _SRC_EPS_W + _SRC_AUDIO_W + 3 * _SRC_GAP
 
 
-def source_columns(width: int) -> int:
-    """Cells left for the title when a source row is ``width`` cells wide."""
-    return max(16, width - _SRC_FIXED - 3)  # 3: the row's marker gutter
+_SRC_HAS_W = 10
 
 
-def source_header(title_w: int) -> str:
+def source_columns(width: int, *, has_episode: bool = False) -> int:
+    """Cells left for the title when a source row is ``width`` cells wide.
+
+    ``has_episode`` reserves the extra "has episode N" column (TUI-08).
+    """
+    extra = _SRC_HAS_W + _SRC_GAP if has_episode else 0
+    return max(16, width - _SRC_FIXED - extra - 3)  # 3: the row's marker gutter
+
+
+def source_header(title_w: int, episode: float | None = None) -> str:
     """The column headings, aligned with `SourceItem`'s cells."""
     gap = " " * _SRC_GAP
+    has = f"{gap}{fit(f'ep {episode:g}', _SRC_HAS_W)}" if episode is not None else ""
     return (f"[dim]{fit('title', title_w)}{gap}{fit('provider', _SRC_PROVIDER_W)}"
-            f"{gap}{fit('eps', _SRC_EPS_W)}{gap}{fit('audio', _SRC_AUDIO_W)}[/dim]")
+            f"{gap}{fit('eps', _SRC_EPS_W)}{gap}{fit('audio', _SRC_AUDIO_W)}{has}[/dim]")
 
 
 class SourceItem(ListItem):
     """A ListItem for one provider entry in the source picker: one line, four
-    fixed-width columns — title | provider | eps | sub/dub."""
+    fixed-width columns — title | provider | eps | sub/dub — and, when the
+    picker was opened for a particular episode, a fifth saying whether this
+    source lists it (``None`` = still checking)."""
 
-    def __init__(self, source, title_w: int = 50) -> None:
+    def __init__(self, source, title_w: int = 50, *, show_has: bool = False,
+                 has_episode: bool | None = None) -> None:
         self.source = source
+        self.show_has = show_has
+        self.has_episode = has_episode
         self._static = Static(self._text(title_w))
         super().__init__(self._static)
+
+    def _has_text(self) -> str:
+        if self.has_episode is None:
+            return "[dim]checking…[/dim]"
+        return "[$success]has it[/]" if self.has_episode else "[$warning]not listed[/]"
 
     def _text(self, title_w: int) -> str:
         s = self.source
         gap = " " * _SRC_GAP
         eps = f"{s.episode_count} eps" if s.episode_count else "? eps"
+        has = ""
+        if self.show_has:
+            plain = ("checking…" if self.has_episode is None
+                     else "has it" if self.has_episode else "not listed")
+            pad = " " * max(0, _SRC_HAS_W - len(plain))
+            has = f"{gap}{self._has_text()}{pad}"
         return (
             f"{_lit(fit(s.title, title_w))}{gap}"
             f"[$primary]{_lit(fit(s.provider, _SRC_PROVIDER_W))}[/]{gap}"
             f"[dim]{fit(eps, _SRC_EPS_W)}{gap}{fit(s.audio.value.lower(), _SRC_AUDIO_W)}[/dim]"
+            f"{has}"
         )
+
+    def set_has_episode(self, has: bool, title_w: int) -> None:
+        self.has_episode = has
+        self.relayout(title_w)
 
     def relayout(self, title_w: int) -> None:
         self._static.update(self._text(title_w))

@@ -43,7 +43,7 @@ from ...domain.models import (
     StreamCandidate,
 )
 from ...infra.http import CloudflareChallenge, HttpClient, HttpError
-from .._matching import rank_items, scored_matches, search_terms, to_float
+from .._matching import gather_terms, rank_items, to_float
 
 log = logging.getLogger(__name__)
 
@@ -129,16 +129,16 @@ class HianimeProvider:
 
     async def find_sources(self, anime: Anime, audio: Audio) -> list[SourceOption]:
         want_dub = audio is Audio.DUB
-        seen: dict[str, dict] = {}
-        for query in search_terms(anime):
-            html = await self._get_text("/search", {"keyword": query})
-            for item in scored_matches(anime, parse_search(html)):
-                seen.setdefault(item["id"], item)  # dedupe across query terms
-            if seen:
-                break
+
+        async def fetch(query: str) -> list[dict]:
+            return parse_search(await self._get_text("/search", {"keyword": query}))
+
+        # Every term, merged by id — the first term that returns anything is
+        # not necessarily the one that returns the right show.
+        scored = await gather_terms(anime, fetch)
 
         out: list[SourceOption] = []
-        for it in rank_items(anime, list(seen.values())):
+        for it in rank_items(anime, scored):
             # The card states sub and dub counts separately, so an entry with no
             # dub at all can be dropped before it costs a round-trip.
             count = it.get("dub_eps") if want_dub else it.get("sub_eps")

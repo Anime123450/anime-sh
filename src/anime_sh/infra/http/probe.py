@@ -8,7 +8,7 @@ player its full confirm timeout.
 
 Conservative by design: it rejects a stream **only** on a definitive dead
 response. A 2xx/3xx, an origin-side 5xx, or any network error/timeout is treated
-as live, so a good-but-slow or transiently-erroring host is never wrongly
+as live (except a host that does not resolve in DNS at all), so a good-but-slow or transiently-erroring host is never wrongly
 skipped — mpv still gets its chance.
 
 The exception is Cloudflare's 52x family, which is not the origin answering
@@ -21,6 +21,7 @@ possibly play while a working provider sat one place behind it in the fan-out.
 from __future__ import annotations
 
 import logging
+import socket
 
 import httpx
 
@@ -41,6 +42,29 @@ _DEAD_STATUSES = frozenset({401, 402, 403, 404, 410, 451}) | _CLOUDFLARE_ORIGIN_
 AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:150.0) Gecko/20100101 Firefox/150.0"
 
 
+_DNS_MESSAGES = (
+    "getaddrinfo failed",  # Windows
+    "name or service not known",  # glibc
+    "nodename nor servname",  # macOS / BSD
+    "no address associated with hostname",
+    "temporary failure in name resolution",
+)
+
+
+def _is_dns_failure(exc: BaseException) -> bool:
+    """True when ``exc`` (or anything it wraps) is a failed hostname lookup."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, socket.gaierror):
+            return True
+        if any(m in str(cur).lower() for m in _DNS_MESSAGES):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
 class HttpStreamProbe:
     """Ranged, header-only GET that rejects only definitively-dead CDNs."""
 
@@ -57,6 +81,12 @@ class HttpStreamProbe:
             async with client.stream("GET", stream.url, headers=headers) as resp:
                 status = resp.status_code
         except Exception as e:
+            if _is_dns_failure(e):
+                # The CDN host has no DNS record (megavid's s-90.megavid.se on
+                # 30/11/2026): not slow, gone. mpv would only burn its whole
+                # confirm window before the walk could move on.
+                log.debug("probe: %s -> host does not resolve (dead)", stream.url[:60])
+                return False
             log.debug("probe network error for %s: %s", stream.url[:60], e)
             return True  # ambiguous — let the player try
         if status in _DEAD_STATUSES:

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import random as rng
 import sys
 from datetime import date, datetime, timedelta, timezone
@@ -18,13 +19,14 @@ from typing import NamedTuple
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 # Only what building the Typer app actually needs is imported eagerly. Typer
 # resolves parameter annotations when it decorates a command, so the domain
 # types below have to be real objects here — they are also the cheap ones, since
 # `domain` depends on nothing.
-from ..domain.errors import AnimeShError
+from ..domain.errors import AnimeShError, NoStreamsFound
 from ..domain.models import Audio, Season, WatchProgress
 
 # Everything heavier is deferred. `anime --help`, `anime version` and shell
@@ -79,6 +81,10 @@ app = typer.Typer(
     help="anime-sh — the terminal-native anime client.",
     no_args_is_help=False,
     add_completion=True,  # `anime --install-completion` for tab-completion
+    # An unexpected crash prints a traceback, and with locals shown that dump
+    # includes every variable in scope -- the AniList access token and client
+    # secret among them -- into a terminal people paste into bug reports.
+    pretty_exceptions_show_locals=False,
 )
 config_app = typer.Typer(help="View and edit configuration.")
 providers_app = typer.Typer(help="Inspect installed provider plugins.")
@@ -95,6 +101,30 @@ app.add_typer(cache_app, name="cache")
 
 console = Console()
 err = Console(stderr=True)
+
+
+def _print_event(msg: object) -> None:
+    """Render one playback status line to stderr.
+
+    Events are plain text built from provider names, episode titles and
+    exceptions, so they are escaped: a title such as ``[Oshi no Ko]`` is not a
+    style tag, and ``[/x]`` in an error string must not raise MarkupError.
+    """
+    from ..domain.events import event_kind
+
+    style = "yellow" if event_kind(msg) == "warning" else "dim"
+    err.print(f"[{style}]{escape(str(msg))}[/]")
+
+
+def _print_failure(e: BaseException) -> None:
+    """Print a deliberate failure; for NoStreamsFound also say what was tried."""
+    err.print(f"[red]{escape(str(e))}[/]")
+    if isinstance(e, NoStreamsFound):
+        tried = e.summary()
+        if tried:
+            err.print(f"[dim]Tried: {escape(tried)}[/]")
+        if e.reason == "no_dub":
+            err.print("[dim]No dub found anywhere; drop --dub to watch the sub.[/]")
 
 def _known_commands() -> set[str]:
     """Every registered command/group name, read straight from the Typer app so
@@ -120,7 +150,7 @@ _NOT_A_COMMAND = {
     "plugins": "anime providers ls",
     "server": "anime providers ls",
     "servers": "anime providers ls",
-    "watch": "anime play <title>",
+    "watch": 'anime play "Frieren"',
     "help": "anime --help",
     "update": "uv tool upgrade anime-sh",
     "upgrade": "uv tool upgrade anime-sh",
@@ -307,7 +337,7 @@ def config_validate() -> None:
     try:
         load_config()
     except Exception as e:
-        err.print(f"[red]invalid config:[/] {e}")
+        err.print(f"[red]invalid config:[/] {escape(str(e))}")
         raise typer.Exit(code=1)
     typer.echo("config OK")
 
@@ -349,7 +379,7 @@ def config_set(
     try:
         typed = set_config_value(key, value)
     except Exception as e:
-        err.print(f"[red]{e}[/]")
+        err.print(f"[red]{escape(str(e))}[/]")
         raise typer.Exit(code=1)
     console.print(f"[green]Set[/] {key} = [bold]{typed}[/]")
 
@@ -385,7 +415,7 @@ def themes_cmd(
         try:
             set_config_value("ui.theme", set_to)
         except Exception as e:
-            err.print(f"[red]{e}[/]")
+            err.print(f"[red]{escape(str(e))}[/]")
             raise typer.Exit(code=1)
         console.print(f"[green]Theme set to[/] [bold]{set_to}[/]")
         return
@@ -438,7 +468,7 @@ def providers_ls(as_json: bool = typer.Option(False, "--json")) -> None:
     if not any(r["enabled"] for r in rows):
         err.print(
             "[yellow]Every provider is disabled — nothing can be played.[/]\n"
-            "Re-enable one with [cyan]anime providers enable <name>[/]"
+            "Re-enable one with [cyan]anime providers enable animegg[/]"
         )
 
 
@@ -735,12 +765,16 @@ def sources(
 @auth_app.command("login")
 def auth_login(
     client_id: str = typer.Option(
-        None, "--client-id",
+        None, "--client-id", envvar="ANIME_SH_ANILIST_CLIENT_ID",
         help="Your AniList API client id (from anilist.co/settings/developer).",
     ),
     secret: str = typer.Option(
-        None, "--secret",
-        help="Your AniList API client secret — enables the paste-a-code flow.",
+        None, "--secret", envvar="ANIME_SH_ANILIST_CLIENT_SECRET",
+        help=(
+            "Your AniList API client secret — enables the paste-a-code flow. "
+            "Prefer the ANIME_SH_ANILIST_CLIENT_SECRET environment variable: "
+            "a flag value lands in your shell history."
+        ),
     ),
     token: str = typer.Option(
         None, "--token", help="Paste an access token directly (skips the browser)."
@@ -751,8 +785,9 @@ def auth_login(
 
     One-time setup: create an API client at
     https://anilist.co/settings/developer (any name; set "Redirect URL" to
-    https://anilist.co/api/v2/oauth/pin). Then run this with --client-id (and
-    --secret to paste a short code instead of a raw token).
+    https://anilist.co/api/v2/oauth/pin). Then just run `anime auth login`:
+    it asks for the client id and secret (the secret is typed hidden, so it
+    stays out of your shell history). --client-id / --secret skip the questions.
     """
     _run(_auth_login(client_id, secret, token, no_browser))
 
@@ -979,9 +1014,9 @@ async def _search(query, genre, year, fmt, status, sort, limit, as_json) -> None
         # catalogue, so it has nothing local to fall back to.
         local = [] if filtered else await c.library.find_anime_by_title(query)
         if not local:
-            err.print(f"[red]{e}[/]")
+            err.print(f"[red]{escape(str(e))}[/]")
             raise typer.Exit(code=2)
-        err.print(f"[yellow]AniList is unavailable[/] [dim]({e})[/]")
+        err.print(f"[yellow]AniList is unavailable[/] [dim]({escape(str(e))})[/]")
         err.print("[dim]Showing matches from your local library instead.[/]")
         animes = local[:limit]
     finally:
@@ -991,7 +1026,7 @@ async def _search(query, genre, year, fmt, status, sort, limit, as_json) -> None
         json.dump([_anime_dict(a) for a in animes], sys.stdout)
         sys.stdout.write("\n")
         return
-    heading = f"Results for {query!r}" if query else "Browse"
+    heading = f"Results for {escape(repr(query))}" if query else "Browse"
     _print_anime_table(heading, animes)
 
 
@@ -1004,21 +1039,21 @@ async def _next(query: str, as_json: bool) -> None:
     try:
         anime = await c.search.best_match(query)
         if anime is None:
-            err.print(f"[red]No anime found for[/] {query!r}")
+            err.print(f"[red]No anime found for[/] {escape(repr(query))}")
             raise typer.Exit(code=1)
         sequel = await c.metadata.sequel(anime.id)
         if sequel is None:
-            console.print(f"[dim]{anime.title.preferred} has no next season.[/]")
+            console.print(f"[dim]{escape(str(anime.title.preferred))} has no next season.[/]")
             raise typer.Exit(code=0)
         if as_json:
             json.dump(_anime_dict(sequel), sys.stdout)
             sys.stdout.write("\n")
             return
-        err.print(f"[cyan]▶ Next season:[/] {sequel.title.preferred}")
+        err.print(f"[cyan]▶ Next season:[/] {escape(str(sequel.title.preferred))}")
         audio = Audio.DUB if load_config().playback.audio == "dub" else Audio.SUB
         await c.playback.play_and_track(sequel, 1.0, audio=audio)
     except AnimeShError as e:
-        err.print(f"[red]{e}[/]")
+        _print_failure(e)
         raise typer.Exit(code=2)
     finally:
         await c.aclose()
@@ -1029,11 +1064,11 @@ async def _recommend(query: str, limit: int, as_json: bool) -> None:
     try:
         anime = await c.search.best_match(query)
         if anime is None:
-            err.print(f"[red]No anime found for[/] {query!r}")
+            err.print(f"[red]No anime found for[/] {escape(repr(query))}")
             raise typer.Exit(code=1)
         recs = await c.metadata.recommendations(anime.id, limit=limit)
     except AnimeShError as e:
-        err.print(f"[red]{e}[/]")
+        _print_failure(e)
         raise typer.Exit(code=2)
     finally:
         await c.aclose()
@@ -1042,9 +1077,9 @@ async def _recommend(query: str, limit: int, as_json: bool) -> None:
         sys.stdout.write("\n")
         return
     if not recs:
-        console.print(f"[dim]No recommendations for {anime.title.preferred}.[/]")
+        console.print(f"[dim]No recommendations for {escape(str(anime.title.preferred))}.[/]")
         return
-    _print_anime_table(f"Because you liked {anime.title.preferred}", recs)
+    _print_anime_table(f"Because you liked {escape(str(anime.title.preferred))}", recs)
 
 
 # Friendly labels for AniList relation types.
@@ -1063,11 +1098,11 @@ async def _related(query: str, as_json: bool) -> None:
     try:
         anime = await c.search.best_match(query)
         if anime is None:
-            err.print(f"[red]No anime found for[/] {query!r}")
+            err.print(f"[red]No anime found for[/] {escape(repr(query))}")
             raise typer.Exit(code=1)
         relations = await c.metadata.relations(anime.id)
     except AnimeShError as e:
-        err.print(f"[red]{e}[/]")
+        _print_failure(e)
         raise typer.Exit(code=2)
     finally:
         await c.aclose()
@@ -1079,12 +1114,12 @@ async def _related(query: str, as_json: bool) -> None:
         sys.stdout.write("\n")
         return
     if not relations:
-        console.print(f"[dim]{anime.title.preferred} has no related anime.[/]")
+        console.print(f"[dim]{escape(str(anime.title.preferred))} has no related anime.[/]")
         return
     relations.sort(key=lambda ra: (
         _RELATION_ORDER.index(ra[0]) if ra[0] in _RELATION_ORDER else len(_RELATION_ORDER)
     ))
-    table = Table(title=f"Related to {anime.title.preferred}",
+    table = Table(title=f"Related to {escape(str(anime.title.preferred))}",
                   title_justify="left", header_style="bold cyan")
     table.add_column("Relation", style="magenta")
     table.add_column("Title", style="bold")
@@ -1116,7 +1151,7 @@ async def _list(status: str | None, as_json: bool) -> None:
             raise typer.Exit(code=1)
         entries = await c.tracker.fetch_list()
     except AnimeShError as e:
-        err.print(f"[red]{e}[/]")
+        _print_failure(e)
         raise typer.Exit(code=2)
     finally:
         await c.aclose()
@@ -1154,7 +1189,7 @@ async def _list(status: str | None, as_json: bool) -> None:
             total = e.anime.episode_count
             prog = f"{e.progress}/{total}" if total else f"{e.progress}"
             score = f"  [green]★{e.score:g}[/green]" if e.score else ""
-            console.print(f"  {e.anime.title.preferred}  [dim]{prog}[/dim]{score}")
+            console.print(f"  {escape(str(e.anime.title.preferred))}  [dim]{prog}[/dim]{score}")
 
 
 def _match_list_entry(entries, query: str):
@@ -1186,19 +1221,19 @@ async def _rate_or_status(query, *, score=None, new_status=None) -> None:
         entries = await c.tracker.fetch_list()
         entry = _match_list_entry(entries, query)
         if entry is None:
-            err.print(f"[red]{query!r} isn't on your AniList list.[/] "
+            err.print(f"[red]{escape(repr(query))} isn't on your AniList list.[/] "
                       "Add it first (e.g. `anime mark` or on the site).")
             raise typer.Exit(code=1)
         media_id = entry.anime.id.anilist
         title = entry.anime.title.preferred
         if score is not None:
             await c.tracker.set_score(media_id, score)
-            console.print(f"[green]Rated[/] {title} [bold]{score:g}/10[/].")
+            console.print(f"[green]Rated[/] {escape(str(title))} [bold]{score:g}/10[/].")
         else:
             await c.tracker.set_status(media_id, new_status)
-            console.print(f"[green]Moved[/] {title} → [bold]{new_status.lower()}[/].")
+            console.print(f"[green]Moved[/] {escape(str(title))} → [bold]{new_status.lower()}[/].")
     except AnimeShError as e:
-        err.print(f"[red]{e}[/]")
+        _print_failure(e)
         raise typer.Exit(code=2)
     finally:
         await c.aclose()
@@ -1209,12 +1244,12 @@ async def _unmark(query: str) -> None:
     try:
         anime = await c.search.best_match(query)
         if anime is None:
-            err.print(f"[red]No anime found for[/] {query!r}")
+            err.print(f"[red]No anime found for[/] {escape(repr(query))}")
             raise typer.Exit(code=1)
         removed = await c.library_service.unmark(anime.id)
         console.print(
             f"[yellow]Cleared[/] {removed} local progress row(s) for "
-            f"{anime.title.preferred}."
+            f"{escape(str(anime.title.preferred))}."
         )
     finally:
         await c.aclose()
@@ -1295,7 +1330,7 @@ async def _mark(query: str, episode: float, single: bool, force: bool,
     try:
         anime = await c.search.best_match(query)
         if anime is None:
-            err.print(f"[red]No anime found for[/] {query!r}")
+            err.print(f"[red]No anime found for[/] {escape(repr(query))}")
             raise typer.Exit(code=1)
 
         # A catch-up sets AniList progress to exactly this episode, so a mark
@@ -1309,7 +1344,7 @@ async def _mark(query: str, episode: float, single: bool, force: bool,
             if current is not None and current > episode and not force:
                 err.print(
                     f"[red]AniList has you at episode {current} of "
-                    f"{anime.title.preferred}; marking {episode:g} would lower "
+                    f"{escape(str(anime.title.preferred))}; marking {episode:g} would lower "
                     f"it.[/] Pass --force if that is what you meant."
                 )
                 raise typer.Exit(code=2)
@@ -1319,7 +1354,7 @@ async def _mark(query: str, episode: float, single: bool, force: bool,
                 anime, episode, single=single
             )
         except AnimeShError as e:
-            err.print(f"[red]{e}[/]")
+            _print_failure(e)
             raise typer.Exit(code=2)
         synced = False
         # `--single` marks one episode, which is not the same statement as "I am
@@ -1336,7 +1371,7 @@ async def _mark(query: str, episode: float, single: bool, force: bool,
                 )
                 synced = True
             except Exception as e:
-                err.print(f"[yellow]Marked locally, but AniList sync failed:[/] {e}")
+                err.print(f"[yellow]Marked locally, but AniList sync failed:[/] {escape(str(e))}")
         if as_json:
             json.dump(
                 {"anilist_id": anime.id.anilist, "title": anime.title.preferred,
@@ -1350,7 +1385,7 @@ async def _mark(query: str, episode: float, single: bool, force: bool,
         span = (f"episode {numbers[0]:g}" if len(numbers) == 1
                 else f"episodes {numbers[0]:g}–{numbers[-1]:g}")
         tail = " [dim](synced to AniList)[/]" if synced else ""
-        console.print(f"[green]Marked[/] {anime.title.preferred} {span} watched{tail}.")
+        console.print(f"[green]Marked[/] {escape(str(anime.title.preferred))} {span} watched{tail}.")
     finally:
         await c.aclose()
 
@@ -1360,7 +1395,7 @@ async def _trending(limit: int, as_json: bool) -> None:
     try:
         animes = await c.metadata.trending(limit=limit)
     except AnimeShError as e:
-        err.print(f"[red]{e}[/]")
+        _print_failure(e)
         raise typer.Exit(code=2)
     finally:
         await c.aclose()
@@ -1393,7 +1428,7 @@ async def _seasonal(season: str | None, year: int | None, as_json: bool) -> None
     try:
         animes = await c.metadata.seasonal(s, y)
     except AnimeShError as e:
-        err.print(f"[red]{e}[/]")
+        _print_failure(e)
         raise typer.Exit(code=2)
     finally:
         await c.aclose()
@@ -1411,7 +1446,7 @@ async def _calendar(days: int, as_json: bool) -> None:
     try:
         events = await c.metadata.airing_schedule(start, end)
     except AnimeShError as e:
-        err.print(f"[red]{e}[/]")
+        _print_failure(e)
         raise typer.Exit(code=2)
     finally:
         await c.aclose()
@@ -1454,14 +1489,14 @@ async def _random(play: bool) -> None:
             err.print("[red]Couldn't fetch anything to pick from.[/]")
             raise typer.Exit(code=1)
         pick = rng.choice(pool)
-        console.print(f"[magenta]🎲 Your pick:[/] [bold]{pick.title.preferred}[/]")
+        console.print(f"[magenta]🎲 Your pick:[/] [bold]{escape(str(pick.title.preferred))}[/]")
         _print_anime_table("", [pick])
         if play:
             audio = Audio.DUB if config.playback.audio == "dub" else Audio.SUB
             err.print("[dim]Searching providers…[/]")
             await c.playback.play_and_track(pick, 1.0, audio=audio)
     except AnimeShError as e:
-        err.print(f"[red]{e}[/]")
+        _print_failure(e)
         raise typer.Exit(code=2)
     finally:
         await c.aclose()
@@ -1483,8 +1518,8 @@ async def _identify(c, query: str):
         local = await c.library.find_anime_by_title(query)
         if not local:
             raise
-        err.print(f"[yellow]AniList is unavailable[/] [dim]({e})[/]")
-        err.print(f"[dim]Using your local library: {local[0].title.preferred}[/]")
+        err.print(f"[yellow]AniList is unavailable[/] [dim]({escape(str(e))})[/]")
+        err.print(f"[dim]Using your local library: {escape(str(local[0].title.preferred))}[/]")
         return local[0]
 
 
@@ -1499,9 +1534,9 @@ async def _play(query, episode, dub, quality, resolve_only, stream=False) -> Non
     try:
         anime = await _identify(c, query)
         if anime is None:
-            err.print(f"[red]No anime found for[/] {query!r}")
+            err.print(f"[red]No anime found for[/] {escape(repr(query))}")
             raise typer.Exit(code=1)
-        err.print(f"[cyan]▶[/] {anime.title.preferred} — Episode {episode:g} ({audio.value.lower()})")
+        err.print(f"[cyan]▶[/] {escape(str(anime.title.preferred))} — Episode {episode:g} ({audio.value.lower()})")
 
         # An episode already on disk needs no provider, and asking anyway is
         # what would break this on a train: `available_episodes` fans out over
@@ -1517,7 +1552,7 @@ async def _play(query, episode, dub, quality, resolve_only, stream=False) -> Non
         if not resolve_only and not have_local:
             # Status lines from playback ("Episode 5/12 — trying HD-1…",
             # "Next episode: 6/12", "Skipped intro") land on stderr.
-            c.playback.set_on_event(lambda msg: err.print(f"[dim]{msg}[/]"))
+            c.playback.set_on_event(_print_event)
             available = await c.playback.available_episodes(anime, audio=audio)
             if available:
                 planned = f" of {anime.episode_count} planned" if anime.episode_count else ""
@@ -1529,7 +1564,7 @@ async def _play(query, episode, dub, quality, resolve_only, stream=False) -> Non
                     err.print(f"[yellow]Episode {episode:g} isn't available (yet).[/]")
                     raise typer.Exit(code=1)
         elif have_local and not resolve_only:
-            c.playback.set_on_event(lambda msg: err.print(f"[dim]{msg}[/]"))
+            c.playback.set_on_event(_print_event)
 
         if resolve_only:
             # allow_local, because this reports what `anime play` *would* do.
@@ -1558,10 +1593,33 @@ async def _play(query, episode, dub, quality, resolve_only, stream=False) -> Non
                 err.print("[dim]Searching providers and resolving stream…[/]")
             await c.playback.play_and_track(anime, episode, audio=audio)
     except AnimeShError as e:
-        err.print(f"[red]{e}[/]")
+        _print_failure(e)
         raise typer.Exit(code=2)
     finally:
         await c.aclose()
+
+
+def _stdin_is_interactive() -> bool:
+    """A person at a keyboard, so it is fine to ask for a missing value."""
+    try:
+        return sys.stdin.isatty()
+    except (AttributeError, ValueError):  # detached / closed stdin
+        return False
+
+
+def _unbracket(value: str | None) -> str | None:
+    """Strip whitespace and a pasted ``<...>`` wrapper from a credential.
+
+    The help used to show ``--client-id <ID>``; people (reasonably) typed the
+    brackets. PowerShell rejects ``<`` outright, but a quoted ``"<123>"`` or a
+    prompt answer would reach us intact, so accept it.
+    """
+    if value is None:
+        return None
+    value = value.strip()
+    if len(value) > 2 and value[0] == "<" and value[-1] == ">":
+        value = value[1:-1].strip()
+    return value or None
 
 
 async def _auth_login(
@@ -1578,6 +1636,8 @@ async def _auth_login(
     )
     from ..infra.tracker.tokens import load_client_id
 
+    interactive = _stdin_is_interactive()
+    client_id, secret = _unbracket(client_id), _unbracket(secret)
     if not token:
         client_id = client_id or load_client_id()
         if not client_id:
@@ -1585,10 +1645,23 @@ async def _auth_login(
                 "[yellow]One-time setup:[/] create an API client at "
                 "https://anilist.co/settings/developer\n"
                 "  • Name: anything (e.g. anime-sh)\n"
-                "  • Redirect URL: https://anilist.co/api/v2/oauth/pin\n"
-                "Then re-run: [bold]anime auth login --client-id <ID> --secret <SECRET>[/]"
+                "  • Redirect URL: https://anilist.co/api/v2/oauth/pin"
             )
-            raise typer.Exit(code=1)
+            if not interactive:
+                err.print(
+                    "Then re-run: [bold]anime auth login --client-id 12345 "
+                    "--secret YOUR_SECRET[/] (your own values, no brackets)"
+                )
+                raise typer.Exit(code=1)
+            client_id = _unbracket(typer.prompt("Client ID (the number AniList shows)"))
+            if not client_id:
+                raise typer.Exit(code=1)
+        if not secret and interactive:
+            # Hidden, and optional: empty falls back to pasting a raw token.
+            secret = _unbracket(typer.prompt(
+                "Client secret (typed hidden; Enter to skip)",
+                default="", hide_input=True, show_default=False,
+            ))
 
         if secret:
             # Auth-code + PIN flow: the page shows a code; exchange it for a token.
@@ -1597,11 +1670,13 @@ async def _auth_login(
             if not no_browser:
                 with contextlib.suppress(Exception):
                     webbrowser.open(url)
-            code = typer.prompt("Paste the code from the page")
+            # Hidden: the code is a one-shot credential, and a pasted line stays
+            # in the scrollback (and any screen recording) otherwise.
+            code = typer.prompt("Paste the code from the page", hide_input=True)
             try:
                 token = await exchange_code(client_id, secret, code)
             except AnimeShError as e:
-                err.print(f"[red]{e}[/]")
+                _print_failure(e)
                 raise typer.Exit(code=1)
         else:
             # Implicit grant: the token itself comes back in the redirect URL.
@@ -1610,7 +1685,10 @@ async def _auth_login(
             if not no_browser:
                 with contextlib.suppress(Exception):
                     webbrowser.open(url)
-            pasted = typer.prompt("Paste the access token (or the full redirect URL)")
+            # Hidden: this *is* the access token (or a URL containing it).
+            pasted = typer.prompt(
+                "Paste the access token (or the full redirect URL)", hide_input=True
+            )
             token = extract_token(pasted)
             if not token:
                 err.print("[red]Couldn't find an access token in that input.[/]")
@@ -1620,7 +1698,7 @@ async def _auth_login(
     try:
         viewer = await tracker.viewer()
     except Exception as e:
-        err.print(f"[red]AniList rejected the token:[/] {e}")
+        err.print(f"[red]AniList rejected the token:[/] {escape(str(e))}")
         raise typer.Exit(code=1)
     finally:
         await tracker.aclose()
@@ -1646,7 +1724,7 @@ async def _auth_status() -> None:
         viewer = await tracker.viewer()
         console.print(f"[green]Linked[/] as [bold]{viewer['name']}[/] (AniList id {viewer['id']}).")
     except Exception as e:
-        console.print(f"[yellow]Token saved but not working:[/] {e}\nRe-run [bold]anime auth login[/].")
+        console.print(f"[yellow]Token saved but not working:[/] {escape(str(e))}\nRe-run [bold]anime auth login[/].")
     finally:
         await tracker.aclose()
 
@@ -1682,7 +1760,7 @@ async def _sync(direction: str) -> None:
             result = await c.sync.pull()
             console.print(f"[green]Imported[/] {result.pulled} ent(y/ies) from AniList.")
     except AnimeShError as e:
-        err.print(f"[red]{e}[/]")
+        _print_failure(e)
         raise typer.Exit(code=2)
     finally:
         await c.aclose()
@@ -1766,17 +1844,17 @@ async def _resume(dub: bool, quality: str | None) -> None:
         episode = top.progress.next_episode
         if top.progress.resumable:
             err.print(
-                f"[cyan]▶[/] Resuming {top.anime.title.preferred} — "
+                f"[cyan]▶[/] Resuming {escape(str(top.anime.title.preferred))} — "
                 f"Episode {episode:g} at {top.progress.position_s}s"
             )
         else:
             err.print(
-                f"[cyan]▶[/] {top.anime.title.preferred} — Episode {episode:g} "
+                f"[cyan]▶[/] {escape(str(top.anime.title.preferred))} — Episode {episode:g} "
                 f"(you finished {top.progress.episode:g})"
             )
         await c.playback.play_and_track(top.anime, episode, audio=audio)
     except AnimeShError as e:
-        err.print(f"[red]{e}[/]")
+        _print_failure(e)
         raise typer.Exit(code=2)
     finally:
         await c.aclose()
@@ -1834,10 +1912,10 @@ async def _favorite_add(query: str) -> None:
     try:
         anime = await _identify(c, query)
         if anime is None:
-            err.print(f"[red]No anime found for[/] {query!r}")
+            err.print(f"[red]No anime found for[/] {escape(repr(query))}")
             raise typer.Exit(code=1)
         await c.library_service.add_favorite(anime)
-        console.print(f"[green]★[/] Favorited {anime.title.preferred}")
+        console.print(f"[green]★[/] Favorited {escape(str(anime.title.preferred))}")
     finally:
         await c.aclose()
 
@@ -1847,10 +1925,10 @@ async def _favorite_rm(query: str) -> None:
     try:
         anime = await _identify(c, query)
         if anime is None:
-            err.print(f"[red]No anime found for[/] {query!r}")
+            err.print(f"[red]No anime found for[/] {escape(repr(query))}")
             raise typer.Exit(code=1)
         await c.library_service.remove_favorite(anime.id)
-        console.print(f"[yellow]☆[/] Removed {anime.title.preferred} from favorites")
+        console.print(f"[yellow]☆[/] Removed {escape(str(anime.title.preferred))} from favorites")
     finally:
         await c.aclose()
 
@@ -1862,7 +1940,7 @@ async def _sources(query, dub, as_json) -> None:
     try:
         anime = await _identify(c, query)
         if anime is None:
-            err.print(f"[red]No anime found for[/] {query!r}")
+            err.print(f"[red]No anime found for[/] {escape(repr(query))}")
             raise typer.Exit(code=1)
         options = await c.playback.list_sources(anime, audio=audio)
     finally:
@@ -1884,7 +1962,7 @@ async def _sources(query, dub, as_json) -> None:
     if not options:
         console.print(f"[yellow]No provider entries matched[/] {anime.title.preferred!r}")
         return
-    table = Table(title=f"Sources for {anime.title.preferred}", title_justify="left", header_style="bold cyan")
+    table = Table(title=f"Sources for {escape(str(anime.title.preferred))}", title_justify="left", header_style="bold cyan")
     table.add_column("Title", style="bold")
     table.add_column("Provider", style="cyan")
     table.add_column("Eps", justify="right")
@@ -1904,7 +1982,7 @@ async def _download(query, episode, dub, quality) -> None:
         # The parser knows *why* — "covers 999999999 episodes", "asks for a
         # negative episode". Swallowing that for one generic line made a
         # refused range look like a syntax error.
-        err.print(f"[red]Bad episode spec[/] {episode!r}: {e}")
+        err.print(f"[red]Bad episode spec[/] {escape(repr(episode))}: {escape(str(e))}")
         err.print("[dim]Use 5, a range 1-12, or a list 1,3,5.[/]")
         raise typer.Exit(code=1)
     if not numbers:
@@ -1919,11 +1997,11 @@ async def _download(query, episode, dub, quality) -> None:
             raise typer.Exit(code=1)
         anime = await _identify(c, query)
         if anime is None:
-            err.print(f"[red]No anime found for[/] {query!r}")
+            err.print(f"[red]No anime found for[/] {escape(repr(query))}")
             raise typer.Exit(code=1)
 
         span = _ep_list(numbers) if len(numbers) > 1 else f"{numbers[0]:g}"
-        err.print(f"[cyan]⬇[/] {anime.title.preferred} — Episode(s) {span}")
+        err.print(f"[cyan]⬇[/] {escape(str(anime.title.preferred))} — Episode(s) {span}")
         saved = skipped = failed = 0
         for n in numbers:
             # Same authority playback uses, so the two can never disagree
@@ -1941,7 +2019,7 @@ async def _download(query, episode, dub, quality) -> None:
                 saved += 1
             except AnimeShError as e:
                 # One bad episode must not abort the batch.
-                console.print(f"[red]✗ Episode {n:g}:[/] {e}")
+                console.print(f"[red]✗ Episode {n:g}:[/] {escape(str(e))}")
                 failed += 1
     finally:
         await c.aclose()
@@ -2014,7 +2092,7 @@ async def _wrapped(year: int | None, out: str | None, as_json: bool) -> None:
     if data.top_shows:
         console.print("\n  [dim]Top shows[/]")
         for title, n in data.top_shows:
-            console.print(f"    {n:>4}  {title}")
+            console.print(f"    {n:>4}  {escape(str(title))}")
     if data.top_genres:
         genres = " · ".join(f"{g} ({n})" for g, n in data.top_genres)
         console.print(f"\n  [dim]Top genres[/]  {genres}")
@@ -2034,7 +2112,7 @@ async def _wrapped(year: int | None, out: str | None, as_json: bool) -> None:
         try:
             path.write_text(render(data), encoding="utf-8")
         except OSError as e:
-            err.print(f"[red]Couldn't write {out}:[/] {e}")
+            err.print(f"[red]Couldn't write {out}:[/] {escape(str(e))}")
             raise typer.Exit(code=1)
         console.print(f"\n[green]✓[/] Card written to [bold]{path}[/]")
 
@@ -2113,20 +2191,20 @@ async def _prefetch(count: int, shows: int, dub: bool, dry_run: bool) -> None:
                     skipped += 1
                     continue
                 if dry_run:
-                    console.print(f"[dim]would fetch[/] {anime.title.preferred} — ep {n:g}")
+                    console.print(f"[dim]would fetch[/] {escape(str(anime.title.preferred))} — ep {n:g}")
                     saved += 1
                     continue
                 try:
                     with console.status(
-                        f"{anime.title.preferred} ep {n:g}: resolving & downloading…",
+                        f"{escape(str(anime.title.preferred))} ep {n:g}: resolving & downloading…",
                         spinner="dots",
                     ):
                         dest = await c.download.download(anime, n, audio=audio)
-                    console.print(f"[green]✓[/] {anime.title.preferred} ep {n:g} → {dest}")
+                    console.print(f"[green]✓[/] {escape(str(anime.title.preferred))} ep {n:g} → {dest}")
                     saved += 1
                 except AnimeShError as e:
                     # One show's provider being down must not cost you the rest.
-                    console.print(f"[red]✗[/] {anime.title.preferred} ep {n:g}: {e}")
+                    console.print(f"[red]✗[/] {escape(str(anime.title.preferred))} ep {n:g}: {escape(str(e))}")
                     failed += 1
     finally:
         await c.aclose()
@@ -2208,7 +2286,7 @@ async def _downloads(as_json: bool) -> None:
         sys.stdout.write("\n")
         return
     if not items:
-        console.print("[dim]No downloads yet.[/] Try [cyan]anime download <title>[/].")
+        console.print('[dim]No downloads yet.[/] Try [cyan]anime download "Frieren"[/].')
         return
     colors = {"done": "green", "downloading": "yellow", "failed": "red", "queued": "dim"}
     table = Table(title="Downloads", title_justify="left", header_style="bold cyan")
@@ -2293,7 +2371,7 @@ async def _favorite_ls(as_json: bool) -> None:
         sys.stdout.write("\n")
         return
     if not items:
-        console.print("[dim]No favorites yet. Add one with[/] anime favorite add <title>")
+        console.print('[dim]No favorites yet. Add one with[/] anime favorite add "Frieren"')
         return
     _print_anime_table("Favorites", [it.anime for it in items])
 
@@ -2416,6 +2494,31 @@ def _force_utf8() -> None:
             pass
 
 
+def _one_line_error(e: BaseException) -> str | None:
+    """A single human sentence for the failures that are the user's environment,
+    not our bug: the network is down, a server said no, a file is missing or
+    locked. ``None`` means "this is a real crash; let it surface".
+
+    Only the host of a failing URL is shown -- stream and API URLs carry tokens
+    in their query strings, and this text ends up pasted into issues.
+    """
+    import httpx
+
+    if isinstance(e, httpx.HTTPStatusError):
+        host = e.request.url.host
+        return f"{host} answered {e.response.status_code} {e.response.reason_phrase}".strip()
+    if isinstance(e, httpx.TimeoutException):
+        return "the request timed out; check your connection and try again"
+    if isinstance(e, httpx.TransportError):
+        return f"could not reach the network ({type(e).__name__}); check your connection"
+    if isinstance(e, httpx.HTTPError):
+        return f"HTTP error: {type(e).__name__}"
+    if isinstance(e, OSError):
+        target = f" {e.filename!r}" if getattr(e, "filename", None) else ""
+        return f"{e.strerror or type(e).__name__}{target}"
+    return None
+
+
 def main() -> None:
     _force_utf8()
     # git-style sugar: `anime <query>` -> `anime play <query>`. Only a bare
@@ -2439,8 +2542,24 @@ def main() -> None:
     except AnimeShError as e:
         # Our own errors already carry a human-readable message (bad config,
         # nothing playable, no such show) — show that, not a stack trace.
-        console.print(f"[red]Error:[/] {e}")
+        console.print(f"[red]Error:[/] {escape(str(e))}")
+        if isinstance(e, NoStreamsFound) and e.summary():
+            console.print(f"[dim]Tried: {escape(e.summary())}[/]")
         raise SystemExit(2) from None
+    except BrokenPipeError:
+        # `anime list | head`: the reader left, which is not an error. Point
+        # stdout at devnull so the interpreter's exit flush does not complain.
+        with contextlib.suppress(OSError, ValueError):
+            sys.stdout = open(os.devnull, "w")  # noqa: SIM115
+        raise SystemExit(0) from None
+    except Exception as e:
+        # Network and file failures are an environment problem; a traceback
+        # (with locals) reads as a crash in anime-sh. ANIME_SH_DEBUG=1 keeps it.
+        line = None if os.environ.get("ANIME_SH_DEBUG") else _one_line_error(e)
+        if line is None:
+            raise
+        console.print(f"[red]Error:[/] {escape(line)}")
+        raise SystemExit(1) from None
 
 
 if __name__ == "__main__":
