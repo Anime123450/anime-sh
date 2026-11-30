@@ -10,8 +10,13 @@ from pathlib import Path
 
 import pytest
 
-import anime_sh.infra.tracker.tokens as tokens
-from anime_sh.infra.tracker.tokens import clear_token, load_client_id, load_token, save_token
+from anime_sh.infra.tracker import tokens
+from anime_sh.infra.tracker.tokens import (
+    clear_token,
+    load_client_id,
+    load_token,
+    save_token,
+)
 
 
 @pytest.fixture
