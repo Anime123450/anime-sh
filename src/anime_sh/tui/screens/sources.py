@@ -214,7 +214,7 @@ class SourcesScreen(Screen):
     async def _check_episode(self, sources: list[SourceOption]) -> None:
         """Ask every listed source whether it carries ``self.episode``, filling
         each row in as its answer arrives (a slow provider doesn't hold the
-        rest). A source that can't say reads as "not listed": the service
+        rest), then measure each one that does ("1080p · English subs"). A source that can't say reads as "not listed": the service
         reports a provider that errors as one that lists nothing."""
         async def one(source: SourceOption) -> None:
             try:
@@ -226,6 +226,20 @@ class SourcesScreen(Screen):
             for item in self.query(SourceItem):
                 if item.source is source:
                     item.set_has_episode(has, self._title_width())
+            if not has:
+                return
+            # Then what it really offers: the resolution its stream declares
+            # and whether it has subtitles in your language. Best-effort.
+            try:
+                report = await self.app.services.playback.measure_source(
+                    self.anime, self.episode, source)
+            except Exception:  # noqa: BLE001 - a failed measure leaves the row as is
+                return
+            if report is None or not report.label:
+                return
+            for item in self.query(SourceItem):
+                if item.source is source:
+                    item.set_quality(report.label, self._title_width())
 
         try:
             await asyncio.gather(*(one(s) for s in sources))

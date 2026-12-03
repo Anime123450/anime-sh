@@ -107,3 +107,12 @@ def test_secondary_inputs_with_unsupported_urls_are_skipped():
     args = _args(ok)
     assert "--audio-file=https://cdn.example/a.m3u8" in args
     assert "--sub-file=https://subs.example/en.vtt" in args
+
+
+def test_a_whole_master_plays_its_top_variant():
+    """mpv's own pick only ever went lower than the quality setting chose."""
+    args = _args(_hls())
+    assert "--hls-bitrate=max" in args
+    # still overridable: player.args come after
+    args = _args(_hls(), extra=["--hls-bitrate=min"])
+    assert args.index("--hls-bitrate=max") < args.index("--hls-bitrate=min")
