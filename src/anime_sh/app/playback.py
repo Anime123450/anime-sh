@@ -60,13 +60,14 @@ from ..domain.models import (
     Audio,
     Episode,
     ProviderRef,
+    Quality,
     SourceOption,
     Stream,
     StreamCandidate,
     StreamKind,
     WatchProgress,
 )
-from ..domain.hls import split_master
+from ..domain.hls import master_heights, quality_for_height, split_master, subtitle_renditions
 from ..domain.ports import (
     DownloadStore,
     Library,
@@ -75,7 +76,14 @@ from ..domain.ports import (
     Resolver,
     Tracker,
 )
-from ..domain.ranking import pick_stream
+from ..domain.ranking import (
+    height_fit,
+    pick_stream,
+    pick_variant,
+    quality_height,
+    target_height,
+)
+from ..domain.subtitles import SUBS_FULL, SUBS_MACHINE, SUBS_UNLISTED, subtitle_fit
 from .providers import ProviderManager
 
 # Writing progress on every mpv position tick would hammer SQLite; throttle.
@@ -105,12 +113,47 @@ _RESOLVE_CONCURRENCY = 4
 # How long to spend reading an HLS master before giving up on narrowing it and
 # handing the player the master as-is (slow to start, but it plays).
 _MASTER_FETCH_TIMEOUT_S = 6.0
+# Comparing sources. Every provider of a tier is walked at once and each stream
+# it resolves is measured (its master's real heights, its subtitle languages),
+# so the one played is the best of all of them rather than whichever answered
+# first -- every provider labels its streams "unknown", so before this the
+# race decided, and it often decided 360p or a source with no English subs.
+# The budget bounds how long that comparison may hold up the first frame.
+_SCOUT_BUDGET_S = 15.0
+# Once a source that meets the quality bar is in hand, how much longer to wait
+# for one that beats it (a slower provider with the same 1080p plus English
+# subtitles where the fast one had none).
+_SCOUT_SETTLE_S = 2.0
+# The height "best" settles for: nothing these providers serve is taller, so
+# waiting the whole budget for a 2160p that never comes only costs time.
+_BEST_BAR_HEIGHT = 1080
 # Recorded as the "provider" for an episode played off the disk, so history and
 # `anime stats` can tell the two apart rather than crediting whichever provider
 # happened to fetch it originally.
 _LOCAL_PROVIDER = "downloads"
 
 log = logging.getLogger(__name__)
+
+
+def _anime_key(anime: Anime) -> str:
+    return f"{anime.id.anilist}:{anime.id.mal}"
+
+
+def _describe(height: int, subs: int, language: str | None, *, dubbed: bool) -> str:
+    """"1080p · English subs" -- what a source offers, for the status line."""
+    parts = [f"{height}p"] if height else []
+    code = (language or "").strip().lower().split("-")[0][:3]
+    name = {"en": "English", "eng": "English"}.get(code, code.upper())
+    if dubbed:
+        parts.append("dub")
+    elif name:
+        if subs >= SUBS_FULL:
+            parts.append(f"{name} subs")
+        elif subs >= SUBS_MACHINE:
+            parts.append(f"machine {name} subs")
+        elif subs < SUBS_UNLISTED:
+            parts.append(f"no {name} subs")
+    return " · ".join(parts)
 
 
 class ResolvedPlayback:
@@ -163,6 +206,159 @@ class _Walk:
     list_failed: set[str] = field(default_factory=set)   # ...whose list errored
     seen: set[tuple[str, str | None]] = field(default_factory=set)  # (url, audio_url)
     charged: set[str] = field(default_factory=set)       # breaker failure recorded
+    # Filled while sources are compared, keyed by the resolved stream URL: the
+    # master already fetched (with the proxied stream it came from), so it is
+    # not fetched twice, and a "1080p · English subs" label for the status line.
+    masters: dict[str, tuple[Stream, str]] = field(default_factory=dict)
+    labels: dict[str, str] = field(default_factory=dict)
+    # False for a dry run (`anime streams`): nothing is charged to a breaker.
+    record: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class SourceReport:
+    """One measured source for an episode, as `anime streams` shows it."""
+
+    rank: int
+    provider: str
+    host: str
+    height: int          # tallest usable height, 0 when it couldn't be read
+    subtitles: str       # "full" | "machine" | "unlisted" | "missing"
+    label: str           # "1080p · English subs"
+    meets_bar: bool      # would end the comparison early
+
+
+@dataclass(slots=True)
+class _Found:
+    """One resolved stream, measured, waiting its turn to be played."""
+
+    episode: Episode
+    stream: Stream
+    provider: str
+    host: str
+    height: int   # tallest usable height (0 = unknown)
+    fit: int      # height_fit() against the quality setting
+    subs: int     # subtitle_fit() score
+    order: int    # tier, provider priority, host rank: the tie-break
+    sticky: int = 0  # 2 = the host the last episode played from, 1 = its provider
+
+    def key(self) -> tuple[int, int, int, int]:
+        """Sort key, best first: a source with real subtitles in your language
+        beats one that may be hardsubbed, which beats one whose subtitles are
+        all in other languages; then the tallest picture; then the better
+        subtitle track; then the provider order the walk always used."""
+        if self.subs >= SUBS_FULL:
+            subs_class = 2
+        elif self.subs >= SUBS_UNLISTED:
+            subs_class = 1  # machine-made, or none listed (possibly hardsubbed)
+        else:
+            subs_class = 0
+        return (-subs_class, -self.fit, -self.subs, -self.sticky, self.order)
+
+    @property
+    def item(self):
+        return self.episode, self.stream, self.provider, self.host
+
+
+class _Scout:
+    """Every provider of one tier walked concurrently; each stream measured as
+    it resolves and queued. The consumer takes what has arrived within a budget,
+    best first, and can keep drawing late arrivals as fallbacks.
+
+    Cancelled on :meth:`aclose`, so a source picked early costs no orphaned
+    work."""
+
+    def __init__(self, svc: "PlaybackService", tier, anime: Anime,
+                 episode_number: float, audio: Audio, walk: _Walk, base: int) -> None:
+        self._svc = svc
+        self._queue: asyncio.Queue[tuple[int, _Found | None]] = asyncio.Queue()
+        self._live: set[int] = set(range(len(tier)))
+        self._reported: set[int] = set()
+        self._tasks = [
+            asyncio.create_task(self._run(i, ref, anime, episode_number, audio, walk, base))
+            for i, ref in enumerate(tier)
+        ]
+
+    async def _run(self, i, ref, anime, episode_number, audio, walk, base) -> None:
+        n = 0
+        try:
+            async with contextlib.aclosing(
+                self._svc._walk_ref(ref, anime, episode_number, walk, quiet=True)
+            ) as items:
+                async for episode, stream, provider, host in items:
+                    found = await self._svc._measure(
+                        episode, stream, provider, host, audio, walk,
+                        order=base + i * 100 + n, anime=anime,
+                    )
+                    n += 1
+                    await self._queue.put((i, found))
+        except Exception as e:  # one provider's crash never ends the comparison
+            log.debug("comparing %s failed: %s", ref.provider, e)
+        finally:
+            self._queue.put_nowait((i, None))
+
+    def _take(self, entry: tuple[int, _Found | None]) -> _Found | None:
+        i, item = entry
+        if item is None:
+            self._live.discard(i)
+        else:
+            self._reported.add(i)
+        return item
+
+    async def gather(self, satisfied, perfect=lambda _f: False) -> list[_Found]:
+        """Everything that arrives until every provider is done or the budget
+        runs out -- or sooner: at once on a ``perfect`` source (nothing can
+        beat it), and once a ``satisfied`` one is in hand, as soon as every
+        provider still working has reported something (a provider's first
+        stream is its best ready host) or the short settle time is up.
+        Never returns empty while a provider is still working: with nothing
+        found yet, waiting is all there is to do."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _SCOUT_BUDGET_S
+        found: list[_Found] = []
+        settle: float | None = None
+        while self._live:
+            if settle is not None and self._live <= self._reported:
+                break  # nobody silent is left to beat what we have
+            until = deadline if settle is None else min(deadline, settle)
+            timeout = until - loop.time() if found else None
+            if timeout is not None and timeout <= 0:
+                break
+            try:
+                entry = await asyncio.wait_for(self._queue.get(), timeout)
+            except (TimeoutError, asyncio.TimeoutError):
+                break
+            item = self._take(entry)
+            if item is None:
+                continue
+            found.append(item)
+            if perfect(item):
+                break
+            if settle is None and satisfied(item):
+                settle = loop.time() + _SCOUT_SETTLE_S
+        return found
+
+    def drain(self) -> list[_Found]:
+        """Whatever has arrived since, without waiting."""
+        out: list[_Found] = []
+        while not self._queue.empty():
+            item = self._take(self._queue.get_nowait())
+            if item is not None:
+                out.append(item)
+        return out
+
+    async def next(self) -> _Found | None:
+        """The next late arrival, or None once every provider is done."""
+        while self._live:
+            item = self._take(await self._queue.get())
+            if item is not None:
+                return item
+        return None
+
+    async def aclose(self) -> None:
+        for task in self._tasks:
+            task.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
 
 
 class PlaybackService:
@@ -210,6 +406,8 @@ class PlaybackService:
         # Optional list-sync tracker (AniList): progress is pushed on completion.
         self._tracker = tracker
         self._tracker_push_warned = False
+        # show -> (provider, host) its last episode started from (sticky source)
+        self._last_good: dict[str, tuple[str, str]] = {}
         # What a session uses when nothing re-reads settings (the CLI, tests).
         self._defaults = PlaybackSettings(
             player=player, quality=quality, subtitle_language=subtitle_language,
@@ -406,15 +604,206 @@ class PlaybackService:
             if local is not None:
                 yield local
 
+        # Each tier's providers are compared, not raced: every stream they
+        # resolve is measured and the best is yielded first (see _Found.key).
+        # A tier whose best meets the quality bar is played from, best to
+        # worst, before the next tier is touched -- the next tier is still
+        # lazy. One whose best falls short (720p only, or no English subtitles
+        # anywhere) is held while the next tier is compared too, and the
+        # combined pool is played best first.
+        held: list[_Found] = []
+        base = 0
         async with contextlib.aclosing(self._ref_tiers(anime, audio, refs)) as tiers:
             async for tier in tiers:
                 for ref in tier:
                     walk.matched.add(ref.provider)
-                    async with contextlib.aclosing(
-                        self._walk_ref(ref, anime, episode_number, walk)
-                    ) as items:
-                        async for item in items:
-                            yield item
+                if not tier:
+                    continue
+                if len(tier) > 1:
+                    self._emit(
+                        f"Episode {_ep_label(anime, episode_number)} — comparing "
+                        f"{len(tier)} sources for the best quality…",
+                        "status", episode_number,
+                    )
+                scout = _Scout(self, tier, anime, episode_number, audio, walk, base)
+                base += 10_000
+                try:
+                    held += await scout.gather(self._satisfies, self._perfect)
+                    held.sort(key=_Found.key)
+                    if not held or not self._satisfies(held[0]):
+                        continue  # a later tier may do better; keep what we have
+                    while True:
+                        held += scout.drain()
+                        held.sort(key=_Found.key)
+                        if not held:
+                            late = await scout.next()
+                            if late is None:
+                                break
+                            held.append(late)
+                        yield held.pop(0).item
+                finally:
+                    await scout.aclose()
+        # Nothing met the bar anywhere: the best of everything that was found,
+        # and say why it's less than asked for.
+        held.sort(key=_Found.key)
+        if held:
+            self._warn_short(anime, episode_number, held[0], audio)
+        for found in held:
+            yield found.item
+
+    def _warn_short(
+        self, anime: Anime, episode_number: float, best: _Found, audio: Audio
+    ) -> None:
+        """The best source falls short of the quality bar or has no subtitles
+        in your language: tell the user before the episode starts, rather than
+        let a 480p picture or Arabic subtitles look like a bug."""
+        language = self._settings().subtitle_language or "en"
+        name = {"en": "English", "eng": "English"}.get(language.lower(), language.upper())
+        label = _ep_label(anime, episode_number)
+        if audio is not Audio.DUB and best.subs < SUBS_UNLISTED:
+            msg = f"No source has {name} subtitles for episode {label}"
+        elif audio is not Audio.DUB and best.subs == SUBS_MACHINE:
+            msg = f"Only machine-made {name} subtitles for episode {label}"
+        elif best.fit < self._bar() and best.height:
+            msg = f"Best available for episode {label} is {best.height}p"
+        else:
+            return
+        self._emit(f"{msg} — playing the best there is.", "warning", episode_number)
+
+    async def measure_source(
+        self, anime: Anime, episode_number: float, source: SourceOption
+    ) -> SourceReport | None:
+        """The best stream one source offers for an episode, measured ("1080p ·
+        English subs") -- what the source picker shows beside each row. None
+        when it resolves nothing. Records nothing against the breaker."""
+        with self._session():
+            walk = _Walk(episode=episode_number, record=False)
+            scout = _Scout(self, [source.ref()], anime, episode_number, source.audio, walk, 0)
+            try:
+                found = await scout.gather(self._satisfies, self._perfect)
+            finally:
+                await scout.aclose()
+            if not found:
+                return None
+            best = min(found, key=_Found.key)
+            names = {SUBS_FULL: "full", SUBS_MACHINE: "machine", SUBS_UNLISTED: "unlisted"}
+            return SourceReport(
+                rank=1, provider=best.provider, host=best.host, height=best.height,
+                subtitles=names.get(best.subs, "missing"),
+                label=walk.labels.get(best.stream.url, ""),
+                meets_bar=self._satisfies(best),
+            )
+
+    def _sticky(self, anime: Anime, provider: str, host: str) -> int:
+        """Prefer, all else equal, where the previous episode of this show
+        played from: the same encode and subtitle styling across a binge."""
+        last = self._last_good.get(_anime_key(anime))
+        if last is None:
+            return 0
+        if last == (provider, host):
+            return 2
+        return 1 if last[0] == provider else 0
+
+    async def survey(
+        self, anime: Anime, episode_number: float, *, audio: Audio = Audio.SUB
+    ) -> list[SourceReport]:
+        """Every source for an episode, measured and ranked best first: the
+        order playback would try them in. Unlike playback this compares every
+        tier in full (each within the same budget), and it records nothing
+        against a provider's breaker."""
+        if not anime.has_released():
+            raise NoStreamsFound(
+                f"{anime.title.preferred!r} has not been released yet",
+                reason="unreleased",
+            )
+        with self._session():
+            walk = _Walk(episode=episode_number, record=False)
+            found: list[_Found] = []
+            base = 0
+            async with contextlib.aclosing(self._ref_tiers(anime, audio, None)) as tiers:
+                async for tier in tiers:
+                    if not tier:
+                        continue
+                    scout = _Scout(self, tier, anime, episode_number, audio, walk, base)
+                    base += 10_000
+                    try:
+                        found += await scout.gather(lambda _f: False)
+                    finally:
+                        await scout.aclose()
+            found.sort(key=_Found.key)
+            names = {SUBS_FULL: "full", SUBS_MACHINE: "machine", SUBS_UNLISTED: "unlisted"}
+            return [
+                SourceReport(
+                    rank=i, provider=f.provider, host=f.host, height=f.height,
+                    subtitles=names.get(f.subs, "missing"),
+                    label=walk.labels.get(f.stream.url, ""),
+                    meets_bar=self._satisfies(f),
+                )
+                for i, f in enumerate(found, 1)
+            ]
+
+    def _bar(self) -> int:
+        """The height_fit() a source must reach to end the comparison early."""
+        target = self._quality
+        if target == "best":
+            return height_fit(_BEST_BAR_HEIGHT, target)
+        if target == "worst":
+            return height_fit(360, target)
+        return height_fit(target_height(target), target)
+
+    def _perfect(self, found: _Found) -> bool:
+        """Nothing another source offers could beat it: the quality asked for
+        and a real subtitle track in your language."""
+        return found.fit >= self._bar() and found.subs >= SUBS_FULL
+
+    def _satisfies(self, found: _Found) -> bool:
+        """Good enough to stop looking: the quality asked for, and subtitles in
+        your language (or none listed, which may mean hardsubbed)."""
+        return found.fit >= self._bar() and found.subs in (SUBS_FULL, SUBS_UNLISTED)
+
+    async def _measure(
+        self, episode: Episode, stream: Stream, provider: str, host: str,
+        audio: Audio, walk: _Walk, *, order: int, anime: Anime | None = None,
+    ) -> _Found:
+        """What a resolved stream really offers: the tallest height its master
+        declares (labels are "unknown" on every provider) and how well its
+        subtitles -- external files and the master's own renditions -- serve
+        the subtitle language. Best-effort: a master that can't be fetched in
+        time is judged by its label."""
+        target = self._quality
+        subs = list(stream.subtitles)
+        heights: list[int] = []
+        if (
+            self._playlists is not None
+            and stream.kind is StreamKind.HLS
+            and not stream.audio_url
+        ):
+            proxied = self._stream_proxy.rewrite(stream) if self._stream_proxy else stream
+            try:
+                async with asyncio.timeout(_MASTER_FETCH_TIMEOUT_S):
+                    text = await self._playlists.text(proxied.url, dict(proxied.headers))
+            except Exception as e:  # judged by its label instead
+                log.debug("measuring %s: master fetch failed: %s", host, e)
+            else:
+                walk.masters[stream.url] = (proxied, text)
+                heights = master_heights(text)
+                subs += subtitle_renditions(text, proxied.url)
+        if heights:
+            height = max(heights, key=lambda h: height_fit(h, target))
+        else:
+            height = quality_height(stream.quality)
+        if height and stream.quality is Quality.UNKNOWN:
+            stream = replace(stream, quality=quality_for_height(height))
+        sfit = subtitle_fit(
+            subs, self._settings().subtitle_language, dubbed=audio is Audio.DUB
+        )
+        walk.labels[stream.url] = _describe(height, sfit, self._settings().subtitle_language,
+                                            dubbed=audio is Audio.DUB)
+        return _Found(
+            episode, stream, provider, host, height,
+            height_fit(height, target), sfit, order,
+            sticky=self._sticky(anime, provider, host) if anime is not None else 0,
+        )
 
     async def _ref_tiers(
         self, anime: Anime, audio: Audio, refs
@@ -433,7 +822,8 @@ class PlaybackService:
                 yield group
 
     async def _walk_ref(
-        self, ref: ProviderRef, anime: Anime, episode_number: float, walk: _Walk
+        self, ref: ProviderRef, anime: Anime, episode_number: float, walk: _Walk,
+        *, quiet: bool = False,
     ):
         """One provider's share of the walk: list episodes, find this one, ask
         for its hosts, resolve them. Every dead end is an attempt on ``walk``."""
@@ -441,21 +831,21 @@ class PlaybackService:
             episodes = await self._episodes_for(ref, anime.id)
         except Exception as e:  # the walk goes on; this provider just can't say  # noqa: BLE001
             walk.list_failed.add(ref.provider)
-            self._note(walk, ref.provider, None, "episodes_failed", _why(e))
+            self._note(walk, ref.provider, None, "episodes_failed", _why(e), quiet=quiet)
             await self._charge(walk, ref.provider)
             return
         episode = _find_episode(episodes, episode_number)
         if episode is None:
             # A provider that simply doesn't carry the episode is healthy --
             # otherwise every niche title would trip every breaker.
-            self._note(walk, ref.provider, None, "no_episode")
+            self._note(walk, ref.provider, None, "no_episode", quiet=quiet)
             return
         walk.listed.add(ref.provider)
         candidates = await self._providers.candidates_for(episode)
         if not candidates:
             # It claims the episode and offers nothing to play: that is the
             # provider being broken (anikoto after 13/09/2026), not a miss.
-            self._note(walk, ref.provider, None, "no_candidates")
+            self._note(walk, ref.provider, None, "no_candidates", quiet=quiet)
             await self._charge(walk, ref.provider)
             return
         resolved_any = False
@@ -466,23 +856,26 @@ class PlaybackService:
                 if key in walk.seen:
                     # Two hosts (or providers) that resolve to the same URL are
                     # one stream: playing it twice costs a full confirm window.
-                    self._note(walk, ref.provider, host, "duplicate")
+                    self._note(walk, ref.provider, host, "duplicate", quiet=quiet)
                     continue
                 walk.seen.add(key)
                 yield episode, stream, ref.provider, host
         if not resolved_any:
             hosts = ", ".join(dict.fromkeys(c.host for c in candidates))
-            self._note(walk, ref.provider, None, "unresolved", hosts)
+            self._note(walk, ref.provider, None, "unresolved", hosts, quiet=quiet)
             await self._charge(walk, ref.provider)
 
     def _note(
         self, walk: _Walk, provider: str, host: str | None, outcome: str,
-        detail: str = "",
+        detail: str = "", *, quiet: bool = False,
     ) -> None:
-        """Record one step that went nowhere, and tell the UI the walk moved on."""
+        """Record one step that went nowhere, and tell the UI the walk moved on.
+
+        ``quiet`` records without a toast: while sources are being compared,
+        a provider that lacks the episode is not the walk "trying next"."""
         attempt = PlaybackAttempt(provider, host, outcome, detail)
         walk.attempts.append(attempt)
-        if outcome == "duplicate":
+        if quiet or outcome == "duplicate":
             return  # not worth a toast: nothing was lost
         if outcome == "start_timeout" and host:
             message = f"{host} didn't play, trying next…"
@@ -493,20 +886,24 @@ class PlaybackService:
     async def _charge(self, walk: _Walk, provider: str) -> None:
         """Count a failure against ``provider``'s breaker -- once per walk, so
         three dead hosts on one provider are one bad play, not three."""
-        if provider == _LOCAL_PROVIDER or provider in walk.charged:
+        if not walk.record or provider == _LOCAL_PROVIDER or provider in walk.charged:
             return
         walk.charged.add(provider)
         await self._record_playback(provider, playable=False)
 
     async def _started(
-        self, walk: _Walk, anime: Anime, episode_number: float, provider: str, host: str
+        self, walk: _Walk, anime: Anime, episode_number: float, provider: str, host: str,
+        label: str | None = None,
     ) -> None:
         """The player confirmed a first frame: the only thing that proves a
-        provider can play, and so the only thing that credits it."""
+        provider can play, and so the only thing that credits it. ``label``
+        says what was picked ("1080p · English subs")."""
         if provider != _LOCAL_PROVIDER:
             await self._record_playback(provider, playable=True)
+            self._last_good[_anime_key(anime)] = (provider, host)
+        suffix = f" — {label}" if label else ""
         self._emit(
-            f"Playing episode {_ep_label(anime, episode_number)} from {host}",
+            f"Playing episode {_ep_label(anime, episode_number)} from {host}{suffix}",
             "started", episode_number,
         )
 
@@ -717,7 +1114,9 @@ class PlaybackService:
             log.debug("stream probe errored, assuming live: %s", e)
             return True
 
-    async def _single_variant(self, stream: Stream, audio: Audio) -> Stream:
+    async def _single_variant(
+        self, stream: Stream, audio: Audio, *, master: str | None = None
+    ) -> Stream:
         """Hand the player one video variant plus one audio track instead of a
         master playlist that carries separate audio renditions.
 
@@ -730,8 +1129,17 @@ class PlaybackService:
         does it for every other host, after the proxy rewrite, so obfuscated
         and XOR-encoded playlists are read already decoded.
 
-        Best-effort: any failure, or a master with audio muxed into the
-        variants (which mpv opens quickly), returns the stream unchanged.
+        A master with audio muxed into the variants is pinned to one variant
+        too. Handed the whole master, the player's adaptive logic picks the
+        resolution -- VLC starts low and steps down whenever its bandwidth
+        estimate dips, which is the "it switched to 360p" complaint -- so the
+        variant the quality setting asks for is the only one it gets. (A muxed
+        master that carries its own subtitle renditions is left whole: one
+        variant alone would lose them. The players are told to hold the top
+        bitrate in that case.)
+
+        Best-effort: any failure returns the stream unchanged. ``master`` is the
+        playlist text when it was already fetched while comparing sources.
         """
         if (
             self._playlists is None
@@ -739,25 +1147,28 @@ class PlaybackService:
             or stream.audio_url
         ):
             return stream
-        try:
-            async with asyncio.timeout(_MASTER_FETCH_TIMEOUT_S):
-                text = await self._playlists.text(stream.url, dict(stream.headers))
-        except Exception as e:  # never block playback on this
-            log.debug("master fetch failed, playing it as-is: %s", e)
-            return stream
+        text = master
+        if text is None:
+            try:
+                async with asyncio.timeout(_MASTER_FETCH_TIMEOUT_S):
+                    text = await self._playlists.text(stream.url, dict(stream.headers))
+            except Exception as e:  # never block playback on this
+                log.debug("master fetch failed, playing it as-is: %s", e)
+                return stream
         # Original-language audio for sub, English for dub. split_master falls
         # back to the playlist's DEFAULT rendition when the language is absent.
         prefer = "en" if audio is Audio.DUB else "ja"
-        variants = split_master(text, stream.url, prefer_lang=prefer)
-        if not variants:
+        variants = split_master(text, stream.url, prefer_lang=prefer, include_muxed=True)
+        chosen = pick_variant(variants, self._quality)
+        if chosen is None:
             return stream
-        options = [
-            replace(stream, url=v.url, quality=v.quality, audio_url=v.audio_url)
-            for v in variants
-        ]
-        chosen = pick_stream(options, self._quality) or stream
-        log.debug("narrowed master to %s + separate audio", chosen.quality)
-        return chosen
+        log.debug(
+            "pinned master to %s (%sp, %s b/s)%s", chosen.quality, chosen.height,
+            chosen.bandwidth, " + separate audio" if chosen.audio_url else "",
+        )
+        return replace(
+            stream, url=chosen.url, quality=chosen.quality, audio_url=chosen.audio_url
+        )
 
     async def _augment_skips(
         self, stream: Stream, anime: Anime, episode_number: float
@@ -858,7 +1269,10 @@ class PlaybackService:
                     f"Episode {_ep_label(anime, episode_number)} — trying {host}…",
                     "status", episode_number,
                 )
-                play_stream = await self._prepare(stream, audio, anime, episode_number)
+                play_stream = await self._prepare(
+                    stream, audio, anime, episode_number, walk=walk
+                )
+                label = walk.labels.get(stream.url)
                 if best is None:
                     best = (provider, host, play_stream)
                 try:
@@ -876,8 +1290,8 @@ class PlaybackService:
                 else:
                     played, last_event = await self._track(
                         handle, anime, episode_number, provider, play_stream,
-                        on_started=lambda p=provider, h=host: self._started(
-                            walk, anime, episode_number, p, h
+                        on_started=lambda p=provider, h=host, lb=label: self._started(
+                            walk, anime, episode_number, p, h, lb
                         ),
                     )
                     if played:
@@ -924,13 +1338,21 @@ class PlaybackService:
         )
 
     async def _prepare(
-        self, stream: Stream, audio: Audio, anime: Anime, episode_number: float
+        self, stream: Stream, audio: Audio, anime: Anime, episode_number: float,
+        *, walk: _Walk | None = None,
     ) -> Stream:
         """Everything done to a resolved stream between "found it" and "hand it
         to the player": proxy rewrite, HLS narrowing, intro/outro times, the
-        subtitle language."""
-        play_stream = self._stream_proxy.rewrite(stream) if self._stream_proxy else stream
-        play_stream = await self._single_variant(play_stream, audio)
+        subtitle language. A master already fetched while comparing sources is
+        reused, with the proxied stream it was fetched through."""
+        cached = walk.masters.pop(stream.url, None) if walk is not None else None
+        if cached is not None:
+            proxied, master = cached
+            play_stream = replace(proxied, quality=stream.quality)
+        else:
+            master = None
+            play_stream = self._stream_proxy.rewrite(stream) if self._stream_proxy else stream
+        play_stream = await self._single_variant(play_stream, audio, master=master)
         play_stream = await self._augment_skips(play_stream, anime, episode_number)
         return replace(
             play_stream,

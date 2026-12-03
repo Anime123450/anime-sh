@@ -6,7 +6,12 @@ search is slow. Everything here is a function of its arguments.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from .models import Audio, Quality, Stream
+
+if TYPE_CHECKING:
+    from .hls import Variant
 
 _QUALITY_RANK: dict[Quality, int] = {
     Quality.Q2160: 5,
@@ -24,6 +29,71 @@ _QUALITY_TARGETS: dict[str, Quality] = {
     "480p": Quality.Q480,
     "worst": Quality.Q360,
 }
+
+
+_QUALITY_HEIGHT: dict[Quality, int] = {
+    Quality.Q2160: 2160,
+    Quality.Q1080: 1080,
+    Quality.Q720: 720,
+    Quality.Q480: 480,
+    Quality.Q360: 360,
+    Quality.UNKNOWN: 0,
+}
+
+# Slack when comparing a measured height with a quality setting: a 1072-line
+# encode is a 1080p one, not "above 720p, below 1080p".
+_HEIGHT_SLACK = 40
+
+
+def quality_height(q: Quality) -> int:
+    """The nominal pixel height of a quality tier (0 for unknown)."""
+    return _QUALITY_HEIGHT.get(q, 0)
+
+
+def target_height(target: str) -> int:
+    """The height a quality setting asks for ("best" asks for 2160)."""
+    return quality_height(_QUALITY_TARGETS.get(target, Quality.Q1080))
+
+
+def height_fit(height: int, target: str = "best") -> int:
+    """How well a stream ``height`` lines tall suits the quality setting.
+
+    Higher is better and an unknown height (0) always scores 0, below every
+    measured one. ``best`` wants the tallest, ``worst`` the shortest, and a
+    specific setting ("720p") the tallest at or under it, then the shortest
+    over it -- the same rule :func:`pick_stream` applies to labels, applied
+    to measured heights so it can compare sources whose labels all say
+    "unknown".
+    """
+    if height <= 0:
+        return 0
+    if target == "best":
+        return 100_000 + height
+    if target == "worst":
+        return 100_000 - height
+    want = target_height(target)
+    if height <= want + _HEIGHT_SLACK:
+        return 100_000 + height
+    return 50_000 - height
+
+
+def pick_variant(variants: "list[Variant]", target: str = "best") -> "Variant | None":
+    """The master variant the quality setting asks for.
+
+    By measured height first, then by declared bandwidth: two 1080p variants
+    differ in bitrate, and a master that declares no resolution at all still
+    gives up its richest variant instead of whichever it listed first.
+    """
+    if not variants:
+        return None
+    sign = -1 if target == "worst" else 1
+    return max(
+        variants,
+        key=lambda v: (
+            height_fit(v.height or quality_height(v.quality), target),
+            sign * v.bandwidth,
+        ),
+    )
 
 
 def quality_score(q: Quality) -> int:

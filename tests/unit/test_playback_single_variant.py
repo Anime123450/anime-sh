@@ -124,12 +124,41 @@ async def test_quality_preference_picks_the_variant():
     assert player.streams[0].url == "https://cdn/h0/720/index.m3u8"
 
 
-async def test_muxed_master_is_left_alone():
-    # Audio inside the variants: mpv opens these quickly, nothing to narrow.
+async def test_muxed_master_is_pinned_to_its_top_variant():
+    # Audio inside the variants. Handed the whole master, the player's
+    # adaptive logic chose the resolution and stepped down to 360p whenever
+    # its bandwidth estimate dipped; now it gets the one variant asked for.
     player, fetcher = _RecordingPlayer(), _Fetcher(MASTER_MUXED)
     await _play(_svc(player, fetcher))
+    (played,) = player.streams
+    assert played.url == "https://cdn/h0/1080/index.m3u8"
+    assert played.audio_url is None
+    assert played.quality is Quality.Q1080
+
+
+async def test_muxed_master_honours_a_lower_quality_setting():
+    player, fetcher = _RecordingPlayer(), _Fetcher(MASTER_MUXED)
+    await _play(_svc(player, fetcher, quality="720p"))
+    assert player.streams[0].url == "https://cdn/h0/720/index.m3u8"
+
+
+async def test_muxed_master_with_its_own_subtitles_is_left_whole():
+    # One variant alone would lose the master's subtitle renditions; the
+    # players' "hold the top bitrate" flags cover this case instead.
+    master = (
+        '#EXTM3U\n#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="s",NAME="English",'
+        'LANGUAGE="en",URI="subs/en.m3u8"\n' + MASTER_MUXED.split("\n", 1)[1]
+    )
+    player, fetcher = _RecordingPlayer(), _Fetcher(master)
+    await _play(_svc(player, fetcher))
     assert player.streams[0].url == "https://cdn/h0/video.m3u8"
-    assert player.streams[0].audio_url is None
+
+
+async def test_the_master_is_fetched_once_not_twice():
+    # Measuring the source and pinning its variant share one fetch.
+    player, fetcher = _RecordingPlayer(), _Fetcher(MASTER_MUXED)
+    await _play(_svc(player, fetcher))
+    assert len(fetcher.fetched) == 1
 
 
 async def test_fetch_failure_plays_master_as_is():

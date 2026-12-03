@@ -252,6 +252,7 @@ async def test_vlc_preserves_supported_headers_and_subtitles(monkeypatch, tmp_pa
     assert _flag(argv, "input-slave") == ["https://subs.example/fr.vtt"]
     assert _flag(argv, "start-time") == ["125"]
     assert _flag(argv, "meta-title") == ["Show - Episode 3"]
+    assert _flag(argv, "adaptive-logic") == ["highest"], "a whole master never steps down"
     assert argv[-2] == "https://cdn.example/ep1.m3u8"
     assert local_subtitle.exists(), "VLC must keep the subtitle until playback ends"
     await handle.stop()
