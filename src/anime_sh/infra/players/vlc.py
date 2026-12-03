@@ -319,6 +319,11 @@ class VlcPlayer:
             f"--http-port={port}",
             f"--http-password={password}",
             f"--meta-title={title}",
+            # A whole HLS master (one with its own subtitle renditions is not
+            # pinned to a variant) plays at the top variant for the rest of
+            # the episode. VLC's default adaptive logic starts low and steps
+            # down whenever its bandwidth estimate dips: the 360p complaint.
+            "--adaptive-logic=highest",
         ]
         if headers.get("referer"):
             argv.append(f"--http-referrer={headers['referer']}")

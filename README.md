@@ -447,6 +447,7 @@ anime play "Frieren" --dub -q 1080p
 anime resume                   # pick up the show you watched most recently
 anime continue                 # what to watch next in every show you have going
 anime sources "Frieren"        # every provider entry that matches
+anime streams "Frieren" -e 1   # every source measured: resolution, English subs, play order
 anime next "Frieren"           # find and play the sequel
 
 # 🔭  Discover

@@ -71,3 +71,33 @@ async def test_picker_without_an_episode_has_no_extra_column():
         await pilot.pause()
         for row in screen.query(SourceItem):
             assert "has it" not in _row_text(row) and "not listed" not in _row_text(row)
+
+
+
+class MeasuredPlayback(Playback):
+    async def measure_source(self, anime, episode, source):
+        from types import SimpleNamespace
+
+        if source is A:
+            return SimpleNamespace(label="1080p · English subs")
+        raise RuntimeError("measuring failed")
+
+
+async def test_picker_shows_what_each_source_measured_at():
+    services = TuiServices(
+        search=FakeSearch(), metadata=FakeMetadata(), library=FakeLibrary(),
+        playback=MeasuredPlayback(), aclose=_noop,
+    )
+    app = AnimeShApp(services, theme="tokyo-night")
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        screen = SourcesScreen(_anime(1, "Frieren"), pick=True, episode=1.0)
+        await app.push_screen(screen)
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        rows = {i.source.provider: i for i in screen.query(SourceItem)}
+        assert "1080p · English subs" in _row_text(rows["hianime"])
+        # a source whose measuring fails keeps its plain "has it" row
+        assert "has it" in _row_text(rows["anikoto"])
+        assert "English subs" not in _row_text(rows["anikoto"])

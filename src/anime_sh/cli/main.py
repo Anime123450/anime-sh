@@ -759,6 +759,20 @@ def sources(
     _run(_sources(query, dub, as_json))
 
 
+@app.command()
+def streams(
+    query: str = typer.Argument(..., help="Title to check."),
+    episode: float = typer.Option(1.0, "-e", "--episode", help="Episode number."),
+    dub: bool = typer.Option(False, "--dub", help="Dubbed audio."),
+    quality: str = typer.Option(None, "-q", "--quality", help="best|1080p|720p|480p|worst"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Measure every source for an episode -- its real resolution and whether
+    it has subtitles in your language -- ranked in the order `anime play`
+    would try them. Nothing is played and no provider is marked down."""
+    _run(_streams(query, episode, dub, quality, as_json))
+
+
 # --------------------------------------------------------------------------- #
 # AniList auth + sync
 # --------------------------------------------------------------------------- #
@@ -1931,6 +1945,70 @@ async def _favorite_rm(query: str) -> None:
         console.print(f"[yellow]☆[/] Removed {escape(str(anime.title.preferred))} from favorites")
     finally:
         await c.aclose()
+
+
+async def _streams(query, episode, dub, quality, as_json) -> None:
+    config = load_config()
+    if quality:
+        config.playback.quality = quality
+    c = build_container(config)
+    audio = Audio.DUB if (dub or config.playback.audio == "dub") else Audio.SUB
+    try:
+        anime = await _identify(c, query)
+        if anime is None:
+            err.print(f"[red]No anime found for[/] {escape(repr(query))}")
+            raise typer.Exit(code=1)
+        if not as_json:
+            err.print(
+                f"[dim]Measuring every source for {escape(str(anime.title.preferred))} "
+                f"episode {episode:g}…[/]"
+            )
+        try:
+            reports = await c.playback.survey(anime, episode, audio=audio)
+        except NoStreamsFound as e:
+            err.print(f"[red]{escape(str(e))}[/]")
+            raise typer.Exit(code=1) from e
+    finally:
+        await c.aclose()
+    if as_json:
+        json.dump(
+            [
+                {
+                    "rank": r.rank, "provider": r.provider, "host": r.host,
+                    "height": r.height, "subtitles": r.subtitles,
+                    "meets_bar": r.meets_bar,
+                }
+                for r in reports
+            ],
+            sys.stdout,
+        )
+        sys.stdout.write("\n")
+        return
+    if not reports:
+        console.print(f"[yellow]No source resolved episode {episode:g}.[/]")
+        return
+    table = Table(
+        title=f"Sources for {escape(str(anime.title.preferred))} ep {episode:g} "
+        f"(quality: {config.playback.quality})",
+        title_justify="left", header_style="bold cyan",
+    )
+    table.add_column("#", justify="right")
+    table.add_column("Provider", style="bold")
+    table.add_column("Host")
+    table.add_column("Resolution", justify="right")
+    table.add_column("Subtitles")
+    colors = {"full": "green", "machine": "yellow", "unlisted": "dim", "missing": "red"}
+    for r in reports:
+        res = f"{r.height}p" if r.height else "?"
+        mark = " ✓" if r.meets_bar else ""
+        table.add_row(
+            str(r.rank), escape(r.provider), escape(r.host), res + mark,
+            f"[{colors[r.subtitles]}]{r.subtitles}[/]",
+        )
+    console.print(table)
+    console.print(
+        "[dim]✓ = meets the quality bar; `anime play` tries these top to bottom.[/]"
+    )
 
 
 async def _sources(query, dub, as_json) -> None:
