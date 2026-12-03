@@ -213,6 +213,7 @@ class SourceItem(ListItem):
         self.source = source
         self.show_has = show_has
         self.has_episode = has_episode
+        self.quality_label: str | None = None  # "1080p · English subs", once measured
         self._static = Static(self._text(title_w))
         super().__init__(self._static)
 
@@ -231,6 +232,8 @@ class SourceItem(ListItem):
                      else "has it" if self.has_episode else "not listed")
             pad = " " * max(0, _SRC_HAS_W - len(plain))
             has = f"{gap}{self._has_text()}{pad}"
+            if self.has_episode and self.quality_label:
+                has += f"{gap}[$accent]{_lit(self.quality_label)}[/]"
         return (
             f"{_lit(fit(s.title, title_w))}{gap}"
             f"[$primary]{_lit(fit(s.provider, _SRC_PROVIDER_W))}[/]{gap}"
@@ -240,6 +243,11 @@ class SourceItem(ListItem):
 
     def set_has_episode(self, has: bool, title_w: int) -> None:
         self.has_episode = has
+        self.relayout(title_w)
+
+    def set_quality(self, label: str, title_w: int) -> None:
+        """What this source measured at for the episode ("1080p · English subs")."""
+        self.quality_label = label or None
         self.relayout(title_w)
 
     def relayout(self, title_w: int) -> None:

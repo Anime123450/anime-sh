@@ -38,16 +38,30 @@ _FORCED_RE = re.compile(r"\b(forced|signs?|songs?)\b", re.IGNORECASE)
 _SDH_RE = re.compile(r"\b(sdh|cc|hearing[- ]impaired)\b", re.IGNORECASE)
 
 
+_FULL_RE = re.compile(r"\b(full|dialogue)\b", re.IGNORECASE)
+
+
+def _describing_text(subtitle: Subtitle) -> str:
+    """Where a host says what a track is. Several put the whole description in
+    the language field and no label ("English (Signs & Songs)" as ``lang`` on
+    flixcloud), so both are read."""
+    return f"{subtitle.label or ''} {subtitle.lang or ''}"
+
+
 def is_forced(subtitle: Subtitle) -> bool:
-    """True for a signs-and-songs-only track (flagged, or named that way)."""
-    return subtitle.forced or bool(_FORCED_RE.search(subtitle.label or ""))
+    """True for a signs-and-songs-only track (flagged, or named that way).
+    "Full Subtitles (incl. songs)" is a dialogue track, not a forced one."""
+    if subtitle.forced:
+        return True
+    text = _describing_text(subtitle)
+    return bool(_FORCED_RE.search(text)) and not _FULL_RE.search(text)
 
 
 def _kind(subtitle: Subtitle) -> int:
     """0 full dialogue track, 1 SDH/CC (dialogue plus sound cues), 2 forced."""
     if is_forced(subtitle):
         return 2
-    if _SDH_RE.search(subtitle.label or ""):
+    if _SDH_RE.search(_describing_text(subtitle)):
         return 1
     return 0
 
@@ -79,6 +93,48 @@ def prioritize_subtitles(
         return (tier, _kind(subtitle), 0 if subtitle.default else 1, index)
 
     return tuple(subtitle for _, subtitle in sorted(enumerate(subtitles), key=rank))
+
+
+# Machine-made dialogue tracks: English, and better than nothing, but a real
+# subtitle track beats them ("English (Dubtitle(AI))" on flixcloud).
+_MACHINE_RE = re.compile(r"\b(ai|dubtitles?|machine|auto[- ]?generated)\b", re.IGNORECASE)
+
+# subtitle_fit scores, best first.
+SUBS_FULL = 3       # a real dialogue track in the wanted language
+SUBS_MACHINE = 2    # only a machine-made one in that language
+SUBS_UNLISTED = 1   # no soft subtitles at all: possibly hardsubbed, unknown
+SUBS_MISSING = 0    # subtitles, but none of them in the wanted language
+
+
+def subtitle_fit(
+    subtitles: Sequence[Subtitle], preferred_language: str | None, *, dubbed: bool = False
+) -> int:
+    """How well a stream's subtitle tracks serve someone who wants
+    ``preferred_language`` -- one of the ``SUBS_*`` scores above.
+
+    Signs-and-songs (forced) tracks don't count: a source whose only "English"
+    is the forced track plays a whole episode with no dialogue subtitles. A
+    stream with no soft tracks at all scores above one whose tracks are all in
+    other languages, because the first may well be hardsubbed and the second is
+    a softsub release that just doesn't have yours. Dubbed audio, or no
+    preference, needs nothing: every stream scores full.
+    """
+    preferred = _language_code(preferred_language or "")
+    if dubbed or not preferred:
+        return SUBS_FULL
+    if not subtitles:
+        return SUBS_UNLISTED
+    best = SUBS_MISSING
+    for subtitle in subtitles:
+        if is_forced(subtitle):
+            continue
+        if _language_code(subtitle.lang) != preferred and _language_code(
+            subtitle.label or ""
+        ) != preferred:
+            continue
+        text = f"{subtitle.lang} {subtitle.label or ''}"
+        best = max(best, SUBS_MACHINE if _MACHINE_RE.search(text) else SUBS_FULL)
+    return best
 
 
 _VTT_BLOCKS = ("NOTE", "STYLE", "REGION")

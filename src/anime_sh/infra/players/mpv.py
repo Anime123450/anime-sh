@@ -653,6 +653,11 @@ class MpvPlayer:
             # to be reported (a youtube-dl probe, then the real failure) against
             # 0 s without it. `player.args` comes later and can turn it back on.
             "--ytdl=no",
+            # When a master playlist reaches mpv whole (one that carries its
+            # own subtitle renditions is not pinned to a variant), take the
+            # top variant instead of the bandwidth guess -- the quality setting
+            # already chose the source; mpv's own pick only ever went lower.
+            "--hls-bitrate=max",
             "--user-agent=" + (stream.headers.get("User-Agent") or _DEFAULT_UA),
             *_BUFFER_ARGS,
         ]

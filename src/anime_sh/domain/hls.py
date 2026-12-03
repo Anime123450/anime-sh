@@ -21,7 +21,7 @@ import re
 from dataclasses import dataclass
 from urllib.parse import urljoin
 
-from .models import Quality
+from .models import Quality, Subtitle
 
 _ATTR_RE = re.compile(r'([A-Z0-9-]+)=("[^"]*"|[^,]*)')
 _HEIGHTS = (
@@ -38,6 +38,12 @@ class Variant:
     url: str
     quality: Quality
     audio_url: str | None
+    # Measured, not labelled: the RESOLUTION height (or one read off the URI)
+    # and the declared BANDWIDTH. 0 when the playlist doesn't say. Picking by
+    # these rather than by ``quality`` alone means a master whose variants carry
+    # no resolution still yields its richest variant, not its first.
+    height: int = 0
+    bandwidth: int = 0
 
 
 def _attrs(line: str) -> dict[str, str]:
@@ -45,7 +51,7 @@ def _attrs(line: str) -> dict[str, str]:
     return {k: v.strip('"') for k, v in _ATTR_RE.findall(body)}
 
 
-def _quality(attrs: dict[str, str], uri: str) -> Quality:
+def _height(attrs: dict[str, str], uri: str) -> int:
     height = 0
     res = attrs.get("RESOLUTION", "")
     if "x" in res:
@@ -56,10 +62,26 @@ def _quality(attrs: dict[str, str], uri: str) -> Quality:
     if not height:
         m = re.search(r"(?<!\d)(2160|1080|720|480|360)(?:p)?(?!\d)", uri)
         height = int(m.group(1)) if m else 0
+    return height
+
+
+def _bandwidth(attrs: dict[str, str]) -> int:
+    try:
+        return int(attrs.get("BANDWIDTH") or attrs.get("AVERAGE-BANDWIDTH") or 0)
+    except ValueError:
+        return 0
+
+
+def quality_for_height(height: int) -> Quality:
+    """The :class:`Quality` tier a pixel height belongs to."""
     for floor, quality in _HEIGHTS:
         if height >= floor - 40:  # 1072, 714 etc. still count as the tier
             return quality
     return Quality.UNKNOWN
+
+
+def _quality(attrs: dict[str, str], uri: str) -> Quality:
+    return quality_for_height(_height(attrs, uri))
 
 
 def _pick_audio(renditions: list[dict[str, str]], prefer_lang: str | None):
@@ -76,12 +98,23 @@ def _pick_audio(renditions: list[dict[str, str]], prefer_lang: str | None):
     return renditions[0]
 
 
-def split_master(text: str, base_url: str, *, prefer_lang: str | None = None) -> list[Variant]:
+def split_master(
+    text: str, base_url: str, *, prefer_lang: str | None = None,
+    include_muxed: bool = False,
+) -> list[Variant]:
     """The master's video variants, each paired with one audio rendition.
 
-    Returns ``[]`` when there is nothing to gain — not a master playlist, or no
-    separate audio renditions (audio muxed into the variants plays fine from
-    the master, and the master keeps mpv's own bitrate switching).
+    Returns ``[]`` when there is nothing to split — not a master playlist, or
+    (unless ``include_muxed``) no separate audio renditions.
+
+    ``include_muxed`` also splits a master whose audio is muxed into the
+    variants, each variant then standing alone (``audio_url`` None). Playback
+    asks for that so the player gets exactly one resolution: handed the whole
+    master, VLC's adaptive logic starts low and switches down whenever the
+    bandwidth estimate dips, which is the "it drops to 360p" bug. A muxed master
+    that carries its own subtitle renditions is still left whole, because one
+    variant on its own would lose them.
+
     ``prefer_lang`` is an ISO-639 prefix ("en" for dub); otherwise the
     playlist's DEFAULT=YES rendition, which is the original-language track.
     """
@@ -89,12 +122,15 @@ def split_master(text: str, base_url: str, *, prefer_lang: str | None = None) ->
         return []
     groups: dict[str, list[dict[str, str]]] = {}
     lines = [ln.strip() for ln in text.splitlines()]
+    has_subtitles = False
     for line in lines:
         if line.startswith("#EXT-X-MEDIA:"):
             a = _attrs(line)
             if a.get("TYPE") == "AUDIO" and a.get("URI"):
                 groups.setdefault(a.get("GROUP-ID", ""), []).append(a)
-    if not groups:
+            elif a.get("TYPE") == "SUBTITLES" and a.get("URI"):
+                has_subtitles = True
+    if not groups and (not include_muxed or has_subtitles):
         return []
 
     variants: list[Variant] = []
@@ -116,6 +152,51 @@ def split_master(text: str, base_url: str, *, prefer_lang: str | None = None) ->
                 url=video_url,
                 quality=_quality(a, uri),
                 audio_url=urljoin(base_url, audio["URI"]) if audio else None,
+                height=_height(a, uri),
+                bandwidth=_bandwidth(a),
             )
         )
     return variants
+
+
+def master_heights(text: str) -> list[int]:
+    """Every variant height a master declares, tallest first ([] if none)."""
+    if "#EXT-X-STREAM-INF" not in text:
+        return []
+    lines = [ln.strip() for ln in text.splitlines()]
+    heights: set[int] = set()
+    for i, line in enumerate(lines):
+        if line.startswith("#EXT-X-STREAM-INF:"):
+            uri = next((ln for ln in lines[i + 1:] if ln and not ln.startswith("#")), "")
+            h = _height(_attrs(line), uri)
+            if h:
+                heights.add(h)
+    return sorted(heights, reverse=True)
+
+
+def subtitle_renditions(text: str, base_url: str) -> list[Subtitle]:
+    """Subtitle tracks the master itself carries (``TYPE=SUBTITLES``).
+
+    Used to *score* a source -- a master with an English rendition has English
+    subtitles even when the resolver listed no external file -- never handed to
+    a player, which reads them from the master on its own.
+    """
+    found: list[Subtitle] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith("#EXT-X-MEDIA:"):
+            continue
+        a = _attrs(line)
+        if a.get("TYPE") != "SUBTITLES" or not a.get("URI"):
+            continue
+        name = a.get("NAME") or None
+        found.append(
+            Subtitle(
+                url=urljoin(base_url, a["URI"]),
+                lang=a.get("LANGUAGE") or name or "",
+                label=name,
+                default=a.get("DEFAULT", "").upper() == "YES",
+                forced=a.get("FORCED", "").upper() == "YES",
+            )
+        )
+    return found

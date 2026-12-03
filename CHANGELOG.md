@@ -4,6 +4,50 @@ All notable changes to anime-sh. Format loosely follows Keep a Changelog.
 
 ## [Unreleased]
 
+### Fixed
+
+- **The picture no longer drops to 360p mid-episode.** Masters whose audio is
+  muxed into the video variants (hianime, anikoto and most others) used to
+  reach the player whole, and VLC's adaptive logic chose the resolution: it
+  starts low and steps down whenever its bandwidth estimate dips. Every master
+  is now pinned to the one variant the quality setting asks for, picked by its
+  measured height and bandwidth rather than its label. A master that carries
+  its own subtitle renditions stays whole (one variant would lose them) and the
+  players are told to hold the top bitrate: mpv `--hls-bitrate=max`, VLC
+  `--adaptive-logic=highest`.
+- **The best source plays, not the fastest.** Every provider labels its streams
+  `unknown`, so the first to answer won -- often a 720p mirror, or a host with
+  only Arabic and Indonesian subtitles while another had 1080p and a real
+  English track. Each tier's providers are now compared concurrently: every
+  stream is measured (the tallest height its master declares, the subtitle
+  languages it and its master carry) and played best first. Subtitles in your
+  language come first, then resolution, then the better subtitle track. The
+  comparison ends as soon as a source has 1080p and proper English subtitles,
+  stops waiting 2 s after one meets the bar, and never holds the first frame
+  past 15 s. The rest stay queued as fallbacks in the same order.
+- **"Signs & Songs" and machine-made tracks no longer count as English
+  subtitles.** Hosts such as flixcloud put the whole description in the
+  language field (`English (Signs & Songs)`), which the forced-track check
+  never read. A source with only a signs track, or only `Dubtitle(AI)`, now
+  ranks below one with a full track, and the player defaults to the full one.
+
+### Added
+
+- **`anime streams <title> -e N`** measures every source for an episode -- its
+  real resolution and whether it has subtitles in your language -- and lists
+  them in the order `anime play` would try them (`--json` too). Nothing is
+  played and no provider is marked down.
+- **The status line says what was picked**: `Playing episode 3 from anizone --
+  1080p · English subs`.
+- **A warning when the best is short of what you asked for** (`No source has
+  English subtitles for episode 3`, `Best available ... is 720p`), so a lower
+  picture doesn't look like a bug.
+- **Binge consistency**: with sources otherwise equal, the next episode plays
+  from the host the previous one played from (same encode, same subtitle
+  styling).
+- **The source picker shows each source's quality** beside "has it" once
+  measured (`1080p · English subs`).
+
 ## [0.2.92] - 2026-10-04
 
 ### Changed
