@@ -6,6 +6,25 @@ All notable changes to anime-sh. Format loosely follows Keep a Changelog.
 
 ### Fixed
 
+- **Proxied streams no longer stall while the cache says it has data.** Sources
+  that go through the local proxy (reanime and other obfuscated hosts) were
+  fetched one segment at a time, behind mpv's own requests. A single segment the
+  CDN sat on stopped the whole episode: one measured run held at 0:05 for 91 s,
+  and mpv's `--network-timeout` never applies to the proxy's requests. One
+  connection also delivered less than the video's bitrate on reanime's CDN, so
+  the buffer drained however deep it was allowed to be. The proxy now reads
+  ahead: it keeps 24 segments in flight on six connections in front of the one
+  mpv last asked for. A segment mpv is waiting on that has not arrived after 8 s
+  gets a second request racing the first. Every attempt has a 60 s limit, and
+  server errors are retried. Nothing is fetched until a playlist is actually
+  played.
+- **mpv buffers the whole episode.** It used to read 20 s ahead and stop at
+  120 s, so a CDN slow spell longer than two minutes still reached the screen.
+  It now keeps reading until it has the entire episode (`--cache-secs` and
+  `--demuxer-readahead-secs` at 86400). The byte caps are 3 GiB ahead and 1 GiB
+  behind; a 24-minute 1080p episode is about 0.5-0.7 GiB. Rewinding never
+  refetches. The bandwidth is spent up front, which is the point. `player.args`
+  still overrides any of it.
 - **The picture no longer drops to 360p mid-episode.** Masters whose audio is
   muxed into the video variants (hianime, anikoto and most others) used to
   reach the player whole, and VLC's adaptive logic chose the resolution: it
