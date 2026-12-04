@@ -452,14 +452,22 @@ def resolve_binary(binary: str) -> str | None:
 # de-obfuscating proxy first. Any hiccup upstream became a visible stall on a
 # connection with bandwidth to spare.
 #
+# 20 s / 120 s of lookahead then still left playback exposed: the buffer was
+# only ever two minutes deep, so a CDN slow spell longer than that drained it.
+# Now mpv keeps reading until it has the whole episode (a day of seconds is
+# "no limit" for anything this plays) and holds on to it, so a stall can only
+# happen before the download has got that far, and a rewind never refetches.
+# A 24-minute 1080p episode measured ~0.5-0.7 GiB; the byte caps leave room for
+# a film. The cost is that bandwidth up front, which is the point.
+#
 # These are *defaults*: `player.args` from config is appended after them, and mpv
 # takes the last occurrence of an option, so anything set there still wins.
 _BUFFER_ARGS = (
     "--cache=yes",
-    "--cache-secs=120",
-    "--demuxer-readahead-secs=20",
-    "--demuxer-max-bytes=400MiB",
-    "--demuxer-max-back-bytes=100MiB",
+    "--cache-secs=86400",
+    "--demuxer-readahead-secs=86400",
+    "--demuxer-max-bytes=3GiB",
+    "--demuxer-max-back-bytes=1GiB",
     # mpv's default is 60 s per network operation. A host that accepts the
     # connection and then says nothing is not worth waiting a minute on when the
     # next source is a keypress away; 15 s still outlasts a slow-but-alive CDN.

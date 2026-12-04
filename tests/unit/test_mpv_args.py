@@ -32,6 +32,23 @@ def test_a_stalled_host_is_given_up_on_after_15_seconds_not_60():
     assert args.index("--network-timeout=15") < args.index("--network-timeout=5")
 
 
+def test_mpv_is_told_to_buffer_the_whole_episode():
+    """A 120 s cap left a two-minute buffer that a long CDN slow spell drained.
+    No time cap short of a day, and byte caps a full 1080p episode fits in."""
+    args = _args(_hls())
+    assert "--cache=yes" in args
+    assert "--cache-secs=86400" in args
+    assert "--demuxer-readahead-secs=86400" in args
+    assert "--demuxer-max-bytes=3GiB" in args
+    assert "--demuxer-max-back-bytes=1GiB" in args
+
+
+def test_the_users_own_buffer_settings_still_win():
+    args = _args(_hls(), extra=["--cache-secs=60", "--demuxer-max-bytes=200MiB"])
+    assert args.index("--cache-secs=86400") < args.index("--cache-secs=60")
+    assert args.index("--demuxer-max-bytes=3GiB") < args.index("--demuxer-max-bytes=200MiB")
+
+
 def test_the_url_follows_a_double_dash_and_is_last():
     """B-11: a bare positional that starts with '-' is parsed as an option."""
     url = "https://cdn.example/ep.m3u8"

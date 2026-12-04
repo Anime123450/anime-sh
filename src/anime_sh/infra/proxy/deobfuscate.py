@@ -21,6 +21,7 @@ import re
 import secrets
 import sys
 import threading
+import time
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urljoin, urlsplit
@@ -28,6 +29,7 @@ from urllib.parse import parse_qs, urljoin, urlsplit
 import httpx
 
 from ...domain.models import Stream
+from .prefetch import SegmentPrefetcher
 
 log = logging.getLogger(__name__)
 
@@ -49,6 +51,14 @@ _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 # plus room for the two-packet confirmation — without holding the whole segment.
 _HEAD_BYTES = 96 * 1024
 _STREAM_CHUNK = 64 * 1024
+
+# One read-ahead attempt at a segment: how long it may take in all, and how long
+# any one wait for bytes may be. The proxy's client otherwise waits 25 s per
+# read with no overall limit, so a CDN that trickled a segment out could hold it
+# for minutes. A slow attempt is also raced by a second one long before this
+# (see prefetch.HEDGE_AFTER_S); the deadline only bounds how long it lingers.
+_SEGMENT_DEADLINE_S = 60.0
+_SEGMENT_TIMEOUT = httpx.Timeout(10.0)
 
 
 def _find_ts_offset(data: bytes, scan: int = 65536) -> int:
@@ -142,6 +152,7 @@ class DeobfuscatingProxy:
         self._thread: threading.Thread | None = None
         self._base: str | None = None
         self._client = self._new_client()
+        self._prefetch = SegmentPrefetcher(self._fetch_segment)
         self._lock = threading.Lock()
         # The URL to fetch comes from the query string, so without this the
         # proxy is a forwarding proxy on loopback with no door on it: while an
@@ -204,6 +215,8 @@ class DeobfuscatingProxy:
             self._server = self._thread = None
             self._base = None  # rewrite() after this must not hand out dead URLs
             client = self._client
+            prefetch = self._prefetch
+        prefetch.close()  # no more read-ahead; anyone waiting on it is released
         if server is not None:
             server.closing = True  # type: ignore[attr-defined]  # quiet in-flight failures
             # shutdown() waits for serve_forever() to notice, so only call it
@@ -227,6 +240,7 @@ class DeobfuscatingProxy:
             proxy = self
             if self._client.is_closed:  # restarting after stop()
                 self._client = self._new_client()
+                self._prefetch = SegmentPrefetcher(self._fetch_segment)
 
             class Handler(BaseHTTPRequestHandler):
                 # HTTP/1.0 — the default — closes the socket after every
@@ -302,6 +316,11 @@ class DeobfuscatingProxy:
         # a fast connection into a stalling one.
         fetched: tuple[int, bytes] | None = None
         if kind not in ("sub", "pl", "key"):
+            # A segment of a playlist that came through here is fetched ahead
+            # of mpv, several at a time, and is already in hand (or on its way)
+            # by the time mpv asks. Anything else is relayed as it arrives.
+            fetched = self._prefetch.get(real, headers)
+        if fetched is None and kind not in ("sub", "pl", "key"):
             try:
                 served = self._stream_segment(req, real, headers)
             except OSError:  # BrokenPipe / ConnectionReset / Aborted: mpv left
@@ -359,6 +378,23 @@ class DeobfuscatingProxy:
             self._respond(req, payload.encode(), "application/vnd.apple.mpegurl")
         else:
             self._respond(req, strip_media_prefix(body), "video/mp2t")
+
+    def _fetch_segment(self, url: str, headers: dict | None) -> tuple[int, bytes]:
+        """One whole-segment GET for the read-ahead, bounded in wall-clock time
+        as well as per read. Raises on a deadline or network error; the
+        prefetcher retries."""
+        deadline = time.monotonic() + _SEGMENT_DEADLINE_S
+        with self._client.stream(
+            "GET", url, headers=headers, timeout=_SEGMENT_TIMEOUT
+        ) as resp:
+            parts: list[bytes] = []
+            for chunk in resp.iter_bytes(_STREAM_CHUNK):
+                parts.append(chunk)
+                if time.monotonic() > deadline:
+                    raise TimeoutError(
+                        f"segment not done after {_SEGMENT_DEADLINE_S:.0f} s"
+                    )
+            return resp.status_code, b"".join(parts)
 
     def _stream_segment(
         self, req, url: str, headers: dict | None
@@ -434,12 +470,15 @@ class DeobfuscatingProxy:
         playlists carry the XOR key forward so they decode too.
         """
         out: list[str] = []
+        segments: list[str] = []
         next_is_playlist = False
         for line in text.splitlines():
             s = line.strip()
             if s and not s.startswith("#"):
                 absolute = urljoin(base_url, s)
                 is_pl = next_is_playlist or ".m3u8" in s.split("?")[0]
+                if not is_pl:
+                    segments.append(absolute)
                 out.append(self._proxy_url(absolute, referer, "pl" if is_pl else None, pk if is_pl else ""))
                 next_is_playlist = False
                 continue
@@ -455,6 +494,8 @@ class DeobfuscatingProxy:
 
                 line = _TAG_URI_RE.sub(_replace_uri, line)
             out.append(line)
+        if segments and "#EXTINF" in text:  # a media playlist: its play order
+            self._prefetch.register(base_url, segments)
         return "\n".join(out) + "\n"
 
     def _respond(self, req: BaseHTTPRequestHandler, data: bytes, content_type: str) -> None:
