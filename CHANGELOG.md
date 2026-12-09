@@ -66,6 +66,10 @@ All notable changes to anime-sh. Format loosely follows Keep a Changelog.
   never read. A source with only a signs track, or only `Dubtitle(AI)`, now
   ranks below one with a full track, and the player defaults to the full one.
 
+- **A segment is no longer fetched twice when mpv asks for it just as its
+  read-ahead is about to start.** The urgent fetch was only counted once its
+  thread ran, so the queued one could start too.
+
 ### Added
 
 - **`anime streams <title> -e N`** measures every source for an episode -- its

@@ -154,30 +154,46 @@ class SegmentPrefetcher:
                 del self._entries[url]
 
     def _start_now(self, entry: _Entry) -> None:
+        """Start an attempt on its own thread. The caller holds the lock.
+
+        The attempt is counted here, before the thread exists. Counted by the
+        thread instead, a queued read-ahead task for the same segment could run
+        first, still see it unstarted, and fetch it too: the CDN was asked
+        twice for the segment mpv was waiting on.
+        """
+        entry.attempts += 1
+        entry.running += 1
         threading.Thread(
             target=self._work, args=(entry, True), daemon=True,
             name="anime-sh-prefetch-urgent",
         ).start()
 
-    def _work(self, entry: _Entry, extra: bool) -> None:
+    def _work(self, entry: _Entry, claimed: bool) -> None:
         """Run attempts for *entry* until one lands or they are used up.
 
-        ``extra`` is a hedge or an urgent start; a queued read-ahead task that
-        finds the segment already started, or no longer wanted, does nothing.
+        ``claimed``: ``_start_now`` already counted the first attempt (a hedge
+        or an urgent start). A queued read-ahead task, which claims nothing,
+        does nothing if it finds the segment already started or no longer
+        wanted.
         """
         first = True
         while True:
             with self._lock:
-                if self._closed or entry.done.is_set():
-                    return
-                if first and not extra and (
-                    entry.attempts > 0 or self._entries.get(entry.url) is not entry
-                ):
-                    return
-                if entry.attempts >= self._max_attempts:
-                    return
-                entry.attempts += 1
-                entry.running += 1
+                if first and claimed:
+                    if self._closed or entry.done.is_set():
+                        entry.running -= 1
+                        return
+                else:
+                    if self._closed or entry.done.is_set():
+                        return
+                    if first and (
+                        entry.attempts > 0 or self._entries.get(entry.url) is not entry
+                    ):
+                        return
+                    if entry.attempts >= self._max_attempts:
+                        return
+                    entry.attempts += 1
+                    entry.running += 1
             first = False
             try:
                 result: tuple[int, bytes] | None = self._fetch(entry.url, entry.headers)
