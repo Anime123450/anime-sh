@@ -4,7 +4,8 @@
 
 .DESCRIPTION
     Run it and you have a working `anime` command. It installs Scoop if you do
-    not have it, adds the two buckets involved, installs anime-sh and mpv, and
+    not have it, and git if you do not have that (Scoop needs it to add
+    buckets), adds the two buckets involved, installs anime-sh and mpv, and
     puts `anime` on your PATH for this window as well as the next one.
 
     Scoop was chosen over the alternatives for one reason: it installs per-user.
@@ -132,7 +133,22 @@ if (Test-Command 'scoop') {
     }
 }
 
-# -- 2. buckets -------------------------------------------------------------- #
+# -- 2. git ------------------------------------------------------------------ #
+# Scoop adds buckets by cloning them, and `scoop bucket add` refuses outright
+# without git: "Git is required for buckets". A fresh Windows has no git, so
+# without this step the installer stopped at the next one on exactly the kind of
+# machine it is meant for. git comes from Scoop's `main` bucket, which a new
+# Scoop already has, so installing it needs no bucket of its own.
+if (Test-Command 'git') {
+    Write-Ok 'git is already installed'
+} else {
+    Invoke-Step 'Installing git (Scoop needs it to add buckets)' {
+        Invoke-Scoop @('install', 'git')
+        Sync-Path
+    }
+}
+
+# -- 3. buckets -------------------------------------------------------------- #
 # mpv lives in `extras`, and a fresh Scoop only has `main`. anime-sh's manifest
 # declares `extras/mpv` as a dependency, so without this bucket the install
 # below fails on a dependency it cannot resolve.
@@ -150,7 +166,7 @@ if ($buckets -match '(?m)^\s*anime-sh\b') {
     Invoke-Step "Adding the anime-sh bucket" { Invoke-Scoop @('bucket', 'add', 'anime-sh', $Bucket) }
 }
 
-# -- 3. anime-sh (and mpv, as its dependency) -------------------------------- #
+# -- 4. anime-sh (and mpv, as its dependency) -------------------------------- #
 # If `anime` already runs but came from somewhere else - a uv or pipx install -
 # say so. Installing it here as well leaves two copies on PATH, and which one
 # wins is decided by PATH order rather than by anything you chose.
@@ -180,7 +196,7 @@ if ($WithFfmpeg) {
     }
 }
 
-# -- 4. PATH, in this window too --------------------------------------------- #
+# -- 5. PATH, in this window too --------------------------------------------- #
 Sync-Path
 
 if ($DryRun) {
@@ -190,7 +206,7 @@ if ($DryRun) {
     exit 0
 }
 
-# -- 5. prove it actually works ---------------------------------------------- #
+# -- 6. prove it actually works ---------------------------------------------- #
 Write-Host ''
 if (-not (Test-Command 'anime')) {
     Write-Fail 'Installed, but `anime` is still not on PATH in this window.'

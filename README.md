@@ -63,8 +63,9 @@ sh install.sh --dry-run
 They are [`install.ps1`](install.ps1) and [`install.sh`](install.sh) in this
 repo, short enough to read in a minute.
 
-**On Windows** it installs [Scoop](https://scoop.sh) if you do not have it, adds
-the `extras` bucket (mpv lives there) and the anime-sh bucket, then installs
+**On Windows** it installs [Scoop](https://scoop.sh) if you do not have it, and
+git if you do not have that (Scoop needs it to add buckets). It adds the
+`extras` bucket (mpv lives there) and the anime-sh bucket, then installs
 anime-sh and mpv. Scoop is per-user, so nothing prompts for administrator and
 nothing is written outside your own profile.
 
