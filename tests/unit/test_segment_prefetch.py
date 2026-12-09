@@ -109,7 +109,9 @@ def test_segments_ahead_are_fetched_in_parallel_before_they_are_asked_for(make):
 
 def test_a_segment_fetched_ahead_is_served_without_asking_the_cdn_again(make):
     rec = _Recorder()
-    p = make(rec, ahead=5)
+    # Nothing here is slow on purpose. A short hedge would race a second
+    # request against any fetch a loaded CI runner happens to stall.
+    p = make(rec, ahead=5, hedge_after_s=10)
     p.get(SEGS[0], None)
     deadline = time.monotonic() + 3
     while SEGS[5] not in rec.calls and time.monotonic() < deadline:
@@ -119,6 +121,33 @@ def test_a_segment_fetched_ahead_is_served_without_asking_the_cdn_again(make):
         assert p.get(url, None) == (200, f"body:{url}".encode())
     for url in SEGS[1:6]:
         assert rec.calls.count(url) == 1
+
+
+def test_an_urgent_fetch_counts_before_its_thread_runs_so_the_queued_one_stands_down():
+    """mpv asks for a segment whose read-ahead task is queued but not yet run.
+    get() starts it at once; if that start only counted once its thread ran,
+    the queued task could run first, see the segment unstarted, and fetch it as
+    well. Seen on a loaded macOS runner as two requests for one segment."""
+    rec = _Recorder()
+    rec.hang_first = {SEGS[1]}  # keep the urgent attempt in flight
+    p = SegmentPrefetcher(rec, workers=1, ahead=0, hedge_after_s=10)
+    p.register("https://cdn.example/index.m3u8", SEGS)
+    try:
+        with p._lock:  # the urgent thread cannot count itself while this is held
+            entry = p._entry("https://cdn.example/index.m3u8", 1, None)
+            p._start_now(entry)
+            assert entry.attempts == 1, "the urgent start was not counted when it was made"
+
+        p._work(entry, False)  # the queued read-ahead task, arriving late
+
+        deadline = time.monotonic() + 3
+        while SEGS[1] not in rec.calls and time.monotonic() < deadline:
+            time.sleep(0.01)
+        time.sleep(0.1)
+        assert rec.calls.count(SEGS[1]) == 1
+    finally:
+        p.close()
+        rec.release.set()
 
 
 def test_the_window_keeps_moving_so_the_whole_episode_is_fetched(make):
