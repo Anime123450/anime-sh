@@ -4,9 +4,11 @@ All notable changes to anime-sh. Format loosely follows Keep a Changelog.
 
 ## [Unreleased]
 
+## [0.2.93] - 2026-12-10
+
 ### Fixed
 
-- **The Windows exe opens the full-screen app again.** The standalone exe (what
+- **The Windows exe opens the full-screen app.** The standalone exe (what
   scoop, chocolatey and `install.ps1` install) was built without the `tui`
   extra, so it never contained Textual. That has been true since the exe was
   first published in v0.2.66. On a fresh PC, bare `anime` said "Reinstall with
