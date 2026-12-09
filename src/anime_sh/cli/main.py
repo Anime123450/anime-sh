@@ -261,15 +261,26 @@ def _root(
     try:
         _launch_tui()
     except ImportError:
-        # Note the escaped brackets: unescaped "[tui]" is eaten by Rich markup,
-        # which is exactly how users end up copying "anime-sh" without the extra.
-        err.print(
-            "[yellow]The full-screen app needs its extra dependencies "
-            "(Textual + Pillow).[/]\n"
-            "Reinstall with the [b]tui[/] extra:\n"
-            "  [cyan]uv tool install --force 'anime-sh\\[tui]'[/]   (recommended)\n"
-            "  [cyan]pip install --user 'anime-sh\\[tui]'[/]"
-        )
+        from .reinstall import is_standalone_build, reinstall_command
+
+        # `escape` matters: an unescaped "[tui]" is eaten by Rich markup, which
+        # is exactly how users end up copying "anime-sh" without the extra.
+        if is_standalone_build():
+            # No uv or pip behind the exe, so the uv advice below would be a
+            # dead end, and a person who is not a programmer uninstalls over it.
+            err.print(
+                "[yellow]This copy of anime-sh is missing its full-screen app.[/]\n"
+                "Update it by running this in PowerShell:\n"
+                f"  [cyan]{escape(reinstall_command())}[/]"
+            )
+        else:
+            err.print(
+                "[yellow]The full-screen app needs its extra dependencies "
+                "(Textual + Pillow).[/]\n"
+                "Reinstall with the [b]tui[/] extra:\n"
+                f"  [cyan]{escape(reinstall_command())}[/]   (recommended)\n"
+                "  [cyan]pip install --user 'anime-sh\\[tui]'[/]"
+            )
         typer.echo(ctx.get_help())
 
 

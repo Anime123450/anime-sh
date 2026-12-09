@@ -89,9 +89,11 @@ jobs:
 
       - name: Build the standalone executable
         shell: bash
-        run: |
-          set -euo pipefail
-          uv run --with pyinstaller python -m PyInstaller --onefile --name anime --console             --collect-all textual --collect-all textual_image --collect-all rich             --collect-all typer --collect-all pydantic             --collect-all aiosqlite --collect-all platformdirs             --collect-submodules anime_sh --collect-data anime_sh             --copy-metadata anime-sh             --distpath dist/bundle --workpath build/pyi --specpath build/pyi             --noconfirm packaging/launcher.py
+        # The build lives in a script so CI builds the same exe on every pull
+        # request. It must install the `tui` extra: `uv run` alone installs only
+        # the core dependencies, `--collect-all textual` then collects nothing,
+        # and v0.2.66 to v0.2.92 shipped an exe that could not open its own app.
+        run: bash scripts/build_bundle.sh
 
       - name: The bundle must actually work
         shell: bash
@@ -125,6 +127,14 @@ jobs:
             fi
           done
           echo "providers present in the bundle: anikoto, anizone"
+
+      - name: The bundle must open its full-screen app
+        shell: bash
+        # `--version` and `providers ls` both passed on an exe with no Textual
+        # in it, and that exe shipped for 27 releases: bare `anime` told people
+        # to reinstall with a uv command for a uv install they never had, and
+        # `anime doctor` crashed. This runs what a new user runs.
+        run: uv run --no-project --with pywinpty python scripts/check_bundle.py dist/bundle/anime.exe
 
       - name: Checksum, under the name the release will publish it as
         shell: bash

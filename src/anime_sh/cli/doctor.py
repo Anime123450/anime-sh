@@ -25,6 +25,7 @@ from ..config.paths import cache_db_path, user_db_path
 from ..domain.errors import NoStreamsFound
 from ..infra import registry
 from ..infra.players.mpv import resolve_binary
+from .reinstall import reinstall_advice, reinstall_command
 
 
 @dataclass(slots=True)
@@ -110,8 +111,7 @@ def _check_cover_art() -> Check:
     except Exception:
         return Check(
             "cover art", False,
-            "Pillow is missing, so posters are skipped entirely — "
-            'reinstall with the tui extra: uv tool install "anime-sh[tui]"',
+            f"Pillow is missing, so posters are skipped entirely — {reinstall_advice()}",
         )
 
     # Importing anything under `anime_sh.tui` pulls in Textual (the package
@@ -128,7 +128,7 @@ def _check_cover_art() -> Check:
         return Check(
             "cover art", False,
             f"the terminal UI is not installed ({e.name or e}), so there are no "
-            'posters — the CLI works without it; add it with: uv tool install "anime-sh[tui]"',
+            f"posters — the CLI works without it; {reinstall_advice()}",
         )
 
     import os
@@ -157,7 +157,7 @@ def _check_cover_art() -> Check:
             "unicode blocks — textual-image did not record a finished capability "
             "probe, so a bitmap is refused rather than risk asking the terminal "
             "once Textual owns the keyboard. Usually an unexpected textual-image "
-            'version: reinstall with uv tool install --force "anime-sh[tui]" and '
+            f"version: reinstall with {reinstall_command()} and "
             "report this line if it persists",
         )
     if graphics_protocol_active():
