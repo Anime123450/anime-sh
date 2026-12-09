@@ -119,3 +119,23 @@ jobs:
                   ep.load()
                   print(f"ok  {group}  {ep.name}")
           PY
+
+  bundle-windows:
+    # The standalone Windows exe is what scoop, chocolatey and install.ps1 put
+    # on a machine with no Python. Until this job existed it was only ever built
+    # at release time, so nothing on a pull request could notice that it was
+    # missing the terminal UI -- and for 27 releases it was.
+    name: build + launch the Windows exe
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - name: Build the standalone executable
+        shell: bash
+        run: bash scripts/build_bundle.sh
+      - name: The bundle must open its full-screen app
+        shell: bash
+        run: uv run --no-project --with pywinpty python scripts/check_bundle.py dist/bundle/anime.exe

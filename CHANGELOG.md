@@ -6,6 +6,22 @@ All notable changes to anime-sh. Format loosely follows Keep a Changelog.
 
 ### Fixed
 
+- **The Windows exe opens the full-screen app again.** The standalone exe (what
+  scoop, chocolatey and `install.ps1` install) was built without the `tui`
+  extra, so it never contained Textual. That has been true since the exe was
+  first published in v0.2.66. On a fresh PC, bare `anime` said "Reinstall with
+  the tui extra: `uv tool install --force 'anime-sh[tui]'`", which is a command
+  for a uv install nobody using the exe has. `anime doctor`, the installer's
+  last step, crashed on `No module named 'textual'`. The build now installs the
+  extra (`scripts/build_bundle.sh`). CI builds the exe on every pull request,
+  runs `anime doctor` and bare `anime` in a real console, and fails unless the
+  app opens. Verified on v0.2.92's published exe, which fails both checks.
+- **Repair advice matches how anime-sh was installed.** The exe now says to
+  rerun the PowerShell installer instead of giving a uv or pip command. Copies
+  installed with uv or pip still get the `uv tool install --force` line.
+- **`install.ps1` works on a PC without git.** Scoop refuses to add a bucket
+  without git ("Git is required for buckets"), and a fresh Windows does not
+  have it. The installer now installs git through Scoop first.
 - **Proxied streams no longer stall while the cache says it has data.** Sources
   that go through the local proxy (reanime and other obfuscated hosts) were
   fetched one segment at a time, behind mpv's own requests. A single segment the
