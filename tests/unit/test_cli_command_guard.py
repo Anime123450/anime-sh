@@ -147,13 +147,14 @@ def test_every_count_option_has_a_floor():
     Asserted over the parsed commands rather than one example, so a `--limit`
     added later cannot be the unguarded one.
     """
-    import click
     import typer
 
     from anime_sh.cli.main import app
 
     group = typer.main.get_command(app)
-    ctx = click.Context(group)
+    # The command's own context class: typer 0.29 vendors its own copy of
+    # click, so `click.Context` is no longer the class these commands use.
+    ctx = group.context_class(group)
     checked = 0
     for name in group.list_commands(ctx):
         for param in group.get_command(ctx, name).params:
@@ -162,8 +163,12 @@ def test_every_count_option_has_a_floor():
             checked += 1
             # Duck-typed rather than isinstance: typer hands back its own
             # range class, so checking the type would pass for the wrong
-            # reason today and fail for the wrong reason later.
-            low = getattr(param.type, "min", None)
+            # reason today and fail for the wrong reason later. Typer 0.29
+            # keeps the bound on the option itself; older typer kept it on a
+            # click range type.
+            low = getattr(param, "min", None)
+            if low is None:
+                low = getattr(getattr(param, "type", None), "min", None)
             assert low is not None and low >= 1, (
                 f"{name} {param.opts}: unbounded, so 0 and negatives get through"
             )
