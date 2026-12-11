@@ -4,6 +4,15 @@ All notable changes to anime-sh. Format loosely follows Keep a Changelog.
 
 ## [Unreleased]
 
+### Fixed
+
+- **The AUR package builds again.** Arch moved to uv_build 0.13, and every
+  published sdist pins `uv_build<0.13`, so `makepkg` stopped at "Unmet
+  dependencies" on every weekly build from 2026-11-16 on. The PKGBUILD now
+  skips that pre-check, which is safe because the package build itself still
+  has to succeed. It is also back in step with releases (0.2.83 → 0.2.93), and
+  `python-curl_cffi` is now optional, as it has been on PyPI since 0.2.84.
+
 ## [0.2.93] - 2026-12-10
 
 ### Fixed
