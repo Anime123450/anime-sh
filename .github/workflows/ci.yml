@@ -35,9 +35,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
         # 3.13 is advertised in the trove classifiers, so it has to be tested.
         python: ["3.11", "3.12", "3.13"]
+        # macOS once, on the newest Python. GitHub's macOS arm64 runners are
+        # short of capacity: between 2026-12-04 and 2026-12-09, three of four
+        # pushes to master went red only because a macOS job was "not acquired
+        # by Runner ... even after multiple attempts", with no test having run.
+        # Each Python version is still tested on Linux and Windows, so the two
+        # extra macOS jobs bought little coverage for a lot of false alarms.
+        include:
+          - os: macos-latest
+            python: "3.13"
     steps:
       - uses: actions/checkout@v7
       - name: Install uv
