@@ -53,6 +53,31 @@ jobs:
         with:
           filename: .github/BROKEN_PROVIDER.md
           update_existing: true # dedupe: reuse the open issue instead of spamming
+      # The step above only ever opens or updates. Nothing closed an issue when
+      # its provider came back, so three of them stayed open for weeks over
+      # providers every nightly run had been passing. Only a clean `ok` closes
+      # one: `blocked` also exits 0, and a Cloudflare page proves nothing.
+      - name: Close the tracking issue once the provider works again
+        if: steps.probe.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PROVIDER: ${{ matrix.provider }}
+        run: |
+          status=$(jq -r '.providers[env.PROVIDER].status // "missing"' \
+            "provider-status-$PROVIDER.json")
+          if [ "$status" != "ok" ]; then
+            echo "$PROVIDER is '$status', not ok - leaving any issue open"
+            exit 0
+          fi
+          title="[canary] $PROVIDER provider is failing"
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          gh issue list --repo "$GITHUB_REPOSITORY" --state open --label canary \
+              --limit 100 --json number,title \
+              --jq ".[] | select(.title == \"$title\") | .number" |
+            while read -r number; do
+              gh issue close "$number" --repo "$GITHUB_REPOSITORY" \
+                --comment "The canary passed for $PROVIDER again: $run_url"
+            done
 
   publish-status:
     # Aggregate status for all providers into one artifact the client can fetch,
