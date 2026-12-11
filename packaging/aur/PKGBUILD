@@ -4,7 +4,7 @@
 # than editing the version and checksum by hand.
 
 pkgname=anime-sh
-pkgver=0.2.83
+pkgver=0.2.93
 pkgrel=1
 pkgdesc="Watch anime from your terminal - finds a source, picks a working mirror, plays it in mpv"
 arch=('any')
@@ -13,12 +13,9 @@ license=('MIT')
 # mpv is what actually plays the video, so it is a hard dependency.
 # The rest are all packaged in [extra] or [community], which is why this is a
 # plain PKGBUILD rather than a vendored virtualenv.
-# Note the underscore in python-curl_cffi - that is genuinely what Arch calls
-# it, and the hyphenated spelling exists in neither the repos nor the AUR.
 depends=(
   'python'
   'python-aiosqlite'
-  'python-curl_cffi'
   'python-httpx'
   'python-platformdirs'
   'python-pydantic'
@@ -30,19 +27,28 @@ depends=(
 # Everything the `tui` extra installs is optional at runtime: `anime --version`
 # and every one-shot command work without it, which is exactly how people lose
 # the TUI by accident, so it is spelled out rather than assumed.
+# curl_cffi moved to the `impersonate` extra in 0.2.84: no bundled provider
+# uses it. Note the underscore - that is genuinely what Arch calls it, and the
+# hyphenated spelling exists in neither the repos nor the AUR.
 optdepends=(
   'ffmpeg: for `anime download` and `anime prefetch`'
   'python-textual: the full-screen TUI (plain `anime`)'
   'python-pillow: cover art in the TUI'
   'python-textual-image: sharper cover art on Sixel/kitty terminals (AUR)'
+  'python-curl_cffi: browser-TLS impersonation for third-party providers'
 )
 makedepends=('python-build' 'python-installer' 'python-uv-build')
 source=("https://files.pythonhosted.org/packages/source/a/anime-sh/anime_sh-$pkgver.tar.gz")
-sha256sums=('1afe3257b838f71c30d6dcac18afc60b0ca0b902cecd011a0b9323a190bef601')
+sha256sums=('c2ff1647a53a8efd5947a380a9f75977302b3fcf38c8e8717f9dc64db1d6526e')
 
 build() {
   cd "anime_sh-$pkgver"
-  python -m build --wheel --no-isolation
+  # The sdist pins uv_build below its next minor (<0.13.0 up to 0.2.93), but a
+  # rolling distro ships whatever uv_build is current, and `build` refuses a
+  # version outside the pin before it tries anything. That failed every weekly
+  # build from the day Arch moved to uv_build 0.13. makedepends already says
+  # what has to be installed; whether it builds is checked by actually building.
+  python -m build --wheel --no-isolation --skip-dependency-check
 }
 
 package() {
