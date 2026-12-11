@@ -202,7 +202,44 @@ async def check_provider(name, provider, metadata, resolvers) -> dict:
             result.update(status="blocked", detail=f"Cloudflare challenge from this IP: {e}")
         else:
             result.update(status="fail", detail=f"{type(e).__name__}: {e}")
+            result["_transient"] = _is_transient(e)
     return _timed(result, started)
+
+
+# Seconds between a transient failure and the one retry it earns.
+RETRY_PAUSE_S = 5.0
+
+
+async def probe(name, provider, metadata, resolvers) -> dict:
+    """``check_provider``, asked twice when the first answer was a timeout or a
+    transport error.
+
+    On 11/12/2026 the first search from a cold CI runner missed the app's 3 s
+    deadline by 305 ms and the canary filed "anizone provider is failing" (#227)
+    against a provider that worked from everywhere else. The deadline is the
+    app's budget and stays; one slow answer is just not an outage. A failure
+    that is the same every time (no match, no episodes) is not retried — that
+    would only double the requests a genuinely broken site gets from us.
+    """
+    result = await check_provider(name, provider, metadata, resolvers)
+    if result.pop("_transient", False):
+        first = result["detail"]
+        await asyncio.sleep(RETRY_PAUSE_S)
+        result = await check_provider(name, provider, metadata, resolvers)
+        result.pop("_transient", None)
+        result["retried_after"] = first
+    return result
+
+
+def _is_transient(exc: BaseException) -> bool:
+    """A timeout or transport failure anywhere in the cause chain — the kind of
+    error a second attempt can answer differently."""
+    seen: BaseException | None = exc
+    while seen is not None:
+        if isinstance(seen, (TimeoutError, HttpError)):
+            return True
+        seen = seen.__cause__ or seen.__context__
+    return False
 
 
 def _is_cloudflare(exc: BaseException) -> bool:
@@ -235,7 +272,7 @@ async def run(only: str | None) -> dict:
     report: dict[str, dict] = {}
     try:
         for provider in providers:
-            report[provider.name] = await check_provider(
+            report[provider.name] = await probe(
                 provider.name, provider, metadata, resolvers
             )
     finally:
@@ -319,6 +356,8 @@ def main() -> int:
         }.get(r["status"], "????")
         play = "playable" if r["playable"] else "unresolved"
         print(f"[{mark}] {name}: {r['detail']} ({play}, {r['latency_ms']}ms)", file=sys.stderr)
+        if r.get("retried_after"):
+            print(f"       retried once after: {r['retried_after']}", file=sys.stderr)
 
     blocked = [n for n, r in report.items() if r["status"] == "blocked"]
     if blocked:
