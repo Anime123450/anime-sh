@@ -1015,11 +1015,17 @@ class MpvPlayer:
             "--idle=yes",
             "--force-window=yes",
             "--keep-open=no",
-            # What a new episode must not inherit: a pause (it would wait,
-            # paused at 0 s, and pass for a stream that never started) and
-            # delays tuned to the previous source's timing. Volume and speed
-            # carry on, as in any mpv playlist. Back to mpv.conf's values.
+            # What a new episode must not inherit, back to mpv.conf's values:
+            # a pause (it would wait, paused at 0 s, and pass for a stream that
+            # never started); loops, which would keep it from ever ending (or
+            # replay the last episode's A-B timestamps in this one); and delays
+            # tuned to the previous source's timing. Volume and speed carry
+            # on, as in any mpv playlist.
             "--reset-on-next-file-append=pause",
+            "--reset-on-next-file-append=loop-file",
+            "--reset-on-next-file-append=loop-playlist",
+            "--reset-on-next-file-append=ab-loop-a",
+            "--reset-on-next-file-append=ab-loop-b",
             "--reset-on-next-file-append=sub-delay",
             "--reset-on-next-file-append=audio-delay",
             "--ytdl=no",  # see _build_args

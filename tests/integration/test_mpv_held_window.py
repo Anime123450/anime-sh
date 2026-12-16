@@ -197,14 +197,17 @@ async def test_a_pause_does_not_carry_into_the_next_episode(media):
                                title="Show - Episode 1")
         assert await _until(h1, lambda ev: ev.position_s >= 1) is not None
         session = _session(player)
-        for name, value in (("pause", True), ("volume", 37), ("sub-delay", 0.4)):
+        for name, value in (("pause", True), ("volume", 37), ("sub-delay", 0.4),
+                            ("loop-file", "inf"), ("ab-loop-a", 0.5), ("ab-loop-b", 1.5)):
             session.send(["set_property", name, value])
         await h1.stop()
         h2 = await player.play(Stream(url=f"{media.base}/ep2.mp4", kind=StreamKind.MP4),
                                title="Show - Episode 2")
-        ev = await _until(h2, lambda ev: ev.position_s >= 1, timeout=8)
-        assert ev is not None and not ev.paused
+        # It plays out to its end: no pause, and no loop to keep it going.
+        ev = await _until(h2, lambda ev: ev.eof, timeout=15)
+        assert ev is not None and ev.reason == "eof"
         await h2.stop()
         state = {name: (await session.ask(["get_property", name], 3) or {}).get("data")
-                 for name in ("volume", "sub-delay")}
-        assert state == {"volume": 37.0, "sub-delay": 0.0}
+                 for name in ("volume", "sub-delay", "loop-file", "ab-loop-a")}
+        assert state == {"volume": 37.0, "sub-delay": 0.0, "loop-file": False,
+                         "ab-loop-a": "no"}
