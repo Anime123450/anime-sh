@@ -22,7 +22,8 @@ import secrets
 import sys
 import threading
 import time
-from dataclasses import replace
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urljoin, urlsplit
 
@@ -59,6 +60,24 @@ _STREAM_CHUNK = 64 * 1024
 # (see prefetch.HEDGE_AFTER_S); the deadline only bounds how long it lingers.
 _SEGMENT_DEADLINE_S = 60.0
 _SEGMENT_TIMEOUT = httpx.Timeout(10.0)
+
+# Playlists (and AES keys) fetched once and shared. mpv works through a stream
+# one request at a time: the video playlist, its key, a segment, then the audio
+# playlist, its key, a segment. On flixcloud each playlist or key is 0.3-0.5 s
+# of server time (plus ~0.5 s of TLS on a new connection), so the audio half
+# alone cost 0.7-1.7 s before the first frame. ``warm`` and the key warming in
+# _fetch_playlist start those fetches early; this cache is where they land, and
+# what makes a second ask for the same URL free. Only finished (VOD) and master
+# playlists are kept; a live one changes between reads.
+_PLAYLIST_TTL_S = 120.0
+_PLAYLIST_CACHE_MAX = 64
+# How long a request waits on someone else's fetch of the same playlist before
+# giving up on it and asking the CDN itself.
+_PLAYLIST_WAIT_S = 30.0
+# AES keys are kept the same way. Only the first few a playlist names are sent
+# for ahead of mpv -- one that rotates keys per segment names hundreds.
+_KEYS_WARMED = 2
+_KEY_MAX_BYTES = 64
 
 
 def _find_ts_offset(data: bytes, scan: int = 65536) -> int:
@@ -102,7 +121,34 @@ def decode_xor_playlist(body: str, key: bytes) -> str:
     return bytes(c ^ key[i % len(key)] for i, c in enumerate(raw)).decode("utf-8")
 
 
+def _decoded(body: bytes, pk: str) -> str | None:
+    """A playlist body as text, XOR-unwrapped with *pk* when it is wrapped.
+    None when the unwrapping fails."""
+    text = body.decode("utf-8", "replace")
+    if not pk:
+        return text
+    try:
+        return decode_xor_playlist(text, base64.b64decode(pk))
+    except Exception:  # noqa: BLE001
+        return None
+
+
 _TAG_URI_RE = re.compile(r'URI="([^"]+)"')
+
+
+def _key_uris(text: str, base_url: str) -> list[str]:
+    """The distinct http(s) AES key URLs a playlist names, in order."""
+    found: list[str] = []
+    for line in text.splitlines():
+        if not line.startswith(("#EXT-X-KEY", "#EXT-X-SESSION-KEY")):
+            continue
+        m = _TAG_URI_RE.search(line)
+        if not m:
+            continue
+        url = urljoin(base_url, m.group(1))
+        if url.startswith(("http://", "https://")) and url not in found:
+            found.append(url)
+    return found
 
 
 def strip_media_prefix(data: bytes) -> bytes:
@@ -144,6 +190,21 @@ class _QuietServer(ThreadingHTTPServer):
         super().server_close()
 
 
+@dataclass(eq=False)
+class _PlaylistSlot:
+    """One playlist fetch, shared by everyone who asks for that URL meanwhile."""
+
+    done: threading.Event = field(default_factory=threading.Event)
+    result: tuple[int, bytes] | None = None
+    at: float = 0.0  # when it landed (monotonic)
+
+
+def _keepable(text: str) -> bool:
+    """A playlist that reads the same next time: a master, or a finished
+    media playlist. A live one grows, so it is never kept."""
+    return "#EXT-X-ENDLIST" in text or "#EXT-X-STREAM-INF" in text
+
+
 class DeobfuscatingProxy:
     """Rewrites obfuscated-CDN streams to play through a local strip-proxy."""
 
@@ -154,6 +215,8 @@ class DeobfuscatingProxy:
         self._client = self._new_client()
         self._prefetch = SegmentPrefetcher(self._fetch_segment)
         self._lock = threading.Lock()
+        self._playlists: dict[str, _PlaylistSlot] = {}  # upstream url -> fetch
+        self._playlists_lock = threading.Lock()
         # The URL to fetch comes from the query string, so without this the
         # proxy is a forwarding proxy on loopback with no door on it: while an
         # episode plays, any other process on the machine could point it at a
@@ -207,6 +270,40 @@ class DeobfuscatingProxy:
             headers={}, subtitles=subs, audio_url=audio_url,
         )
 
+    def warm(self, stream: Stream) -> None:
+        """Start fetching a proxied stream's playlists now, in the background,
+        so they are in hand when the player asks.
+
+        The player fetches the video playlist, then the audio one, each only
+        after the one before it is done; fetched here they arrive together, and
+        start while the player is still being launched. Returns at once. A
+        stream that is not routed through this proxy is left alone.
+        """
+        base = self._base
+        if base is None:
+            return
+        for url in (stream.url, stream.audio_url):
+            if not url or not url.startswith(base + "/"):
+                continue
+            try:
+                qs = parse_qs(urlsplit(url).query)
+                real = base64.urlsafe_b64decode(qs["u"][0]).decode()
+                referer = base64.urlsafe_b64decode(qs.get("r", [""])[0] or "").decode()
+                pk = base64.urlsafe_b64decode(qs.get("x", [""])[0] or "").decode()
+            except Exception:  # noqa: BLE001 -- not one of ours after all
+                continue
+            headers = {"Referer": referer} if referer else None
+            threading.Thread(
+                target=self._warm_one, args=(real, headers, pk), daemon=True,
+                name="anime-sh-proxy-warm",
+            ).start()
+
+    def _warm_one(self, real: str, headers: dict | None, pk: str) -> None:
+        try:
+            self._fetch_playlist(real, headers, pk)
+        except Exception as e:  # noqa: BLE001 -- the player will ask again
+            log.debug("warming %s failed: %s", real[:60], e)
+
     def stop(self) -> None:
         """Stop serving and release everything. Safe to call twice, and a later
         ``rewrite()`` starts a fresh server (its URLs are valid, not dead)."""
@@ -216,6 +313,11 @@ class DeobfuscatingProxy:
             self._base = None  # rewrite() after this must not hand out dead URLs
             client = self._client
             prefetch = self._prefetch
+        with self._playlists_lock:
+            slots = list(self._playlists.values())
+            self._playlists.clear()  # they point at this server's URLs
+        for slot in slots:
+            slot.done.set()  # anyone still waiting fetches for itself
         prefetch.close()  # no more read-ahead; anyone waiting on it is released
         if server is not None:
             server.closing = True  # type: ignore[attr-defined]  # quiet in-flight failures
@@ -315,7 +417,13 @@ class DeobfuscatingProxy:
         # added a full segment of latency to every segment, which is what turned
         # a fast connection into a stalling one.
         fetched: tuple[int, bytes] | None = None
-        if kind not in ("sub", "pl", "key"):
+        if kind == "pl" or (kind not in ("sub", "key") and self._is_known_playlist(real)):
+            # A clear (unwrapped) playlist carries no kind; it is known once it
+            # has been fetched -- or warmed -- through here.
+            fetched = self._fetch_playlist(real, headers, pk)
+        elif kind == "key":
+            fetched = self._fetch_key(real, headers)
+        if fetched is None and kind not in ("sub", "pl", "key"):
             # A segment of a playlist that came through here is fetched ahead
             # of mpv, several at a time, and is already in hand (or on its way)
             # by the time mpv asks. Anything else is relayed as it arrives.
@@ -365,19 +473,128 @@ class DeobfuscatingProxy:
         elif kind == "key":  # AES-128 key: raw bytes, never touched
             self._respond(req, body, "application/octet-stream")
         elif kind == "pl" or body.lstrip()[:7] == b"#EXTM3U":
-            text = body.decode("utf-8", "replace")
-            if pk:
-                try:
-                    text = decode_xor_playlist(text, base64.b64decode(pk))
-                except Exception as e:
-                    log.debug("playlist XOR decode failed for %s: %s", real[:60], e)
-                    with contextlib.suppress(OSError):
-                        req.send_error(502)
-                    return
+            text = _decoded(body, pk)
+            if text is None:
+                log.debug("playlist XOR decode failed for %s", real[:60])
+                with contextlib.suppress(OSError):
+                    req.send_error(502)
+                return
+            if kind != "pl":
+                self._remember_playlist(real, (status_code, body), text, headers)
             payload = self._rewrite_playlist(text, real, referer, pk)
             self._respond(req, payload.encode(), "application/vnd.apple.mpegurl")
         else:
             self._respond(req, strip_media_prefix(body), "video/mp2t")
+
+    # -- playlists ---------------------------------------------------------- #
+    def _is_known_playlist(self, url: str) -> bool:
+        with self._playlists_lock:
+            return url in self._playlists
+
+    def _fetch_playlist(
+        self, url: str, headers: dict | None, pk: str = ""
+    ) -> tuple[int, bytes] | None:
+        """The upstream ``(status, body)`` of a playlist, fetched at most once
+        while it is fresh (see _fetch_shared). The AES keys a kept playlist
+        names are sent for at once: mpv asks for one only after it has read the
+        playlist, and on flixcloud that was another 1.1 s trip each."""
+        def keep(fetched: tuple[int, bytes]) -> bool:
+            text = _decoded(fetched[1], pk)
+            if text is None or not _keepable(text):
+                return False
+            self._warm_keys(text, url, headers)
+            return True
+
+        return self._fetch_shared(url, headers, keep)
+
+    def _fetch_key(self, url: str, headers: dict | None) -> tuple[int, bytes] | None:
+        """An AES-128 key: the same bytes every time it is asked for."""
+        return self._fetch_shared(
+            url, headers, lambda f: 0 < len(f[1]) <= _KEY_MAX_BYTES)
+
+    def _warm_keys(self, text: str, url: str, headers: dict | None) -> None:
+        for key_url in _key_uris(text, url)[:_KEYS_WARMED]:
+            threading.Thread(
+                target=self._warm_key, args=(key_url, headers), daemon=True,
+                name="anime-sh-proxy-key",
+            ).start()
+
+    def _warm_key(self, url: str, headers: dict | None) -> None:
+        try:
+            self._fetch_key(url, headers)
+        except Exception as e:  # noqa: BLE001 -- mpv will ask for it again
+            log.debug("warming key %s failed: %s", url[:60], e)
+
+    def _fetch_shared(
+        self, url: str, headers: dict | None,
+        keep: Callable[[tuple[int, bytes]], bool],
+    ) -> tuple[int, bytes] | None:
+        """The upstream ``(status, body)`` of *url*: from the cache when it was
+        fetched lately, from a fetch already under way when there is one, and
+        from the CDN otherwise. A success *keep* approves stays for
+        _PLAYLIST_TTL_S. None when a fetch it waited on failed -- the caller
+        then asks the CDN itself."""
+        now = time.monotonic()
+        with self._playlists_lock:
+            slot = self._playlists.get(url)
+            if slot is not None and slot.done.is_set() and (
+                slot.result is None or now - slot.at > _PLAYLIST_TTL_S
+            ):
+                del self._playlists[url]
+                slot = None
+            owner = slot is None
+            if owner:
+                slot = self._playlists[url] = _PlaylistSlot()
+        assert slot is not None
+        if not owner:
+            if not slot.done.wait(_PLAYLIST_WAIT_S):
+                return None
+            return slot.result
+        result: tuple[int, bytes] | None = None
+        try:
+            resp = self._client.get(url, headers=headers)
+            result = (resp.status_code, resp.content)
+        except Exception as e:  # noqa: BLE001 -- the caller retries or says 502
+            log.debug("fetch failed for %s: %s", url[:60], e)
+        kept = False
+        try:
+            kept = result is not None and 200 <= result[0] < 300 and keep(result)
+        finally:
+            with self._playlists_lock:
+                slot.result = result
+                slot.at = time.monotonic()
+                if not kept and self._playlists.get(url) is slot:
+                    del self._playlists[url]
+                elif kept:
+                    self._trim_playlists()
+            slot.done.set()
+        return result
+
+    def _remember_playlist(
+        self, url: str, fetched: tuple[int, bytes], text: str, headers: dict | None
+    ) -> None:
+        """Keep a playlist that came in on the segment path (a clear one, whose
+        URL said nothing), so the player's second request for it is answered
+        from here."""
+        if not (200 <= fetched[0] < 300 and _keepable(text)):
+            return
+        with self._playlists_lock:
+            if url in self._playlists:
+                return
+            slot = _PlaylistSlot(result=fetched, at=time.monotonic())
+            slot.done.set()
+            self._playlists[url] = slot
+            self._trim_playlists()
+        self._warm_keys(text, url, headers)
+
+    def _trim_playlists(self) -> None:
+        """Drop the oldest finished entries past the cap. Caller holds the lock."""
+        if len(self._playlists) <= _PLAYLIST_CACHE_MAX:
+            return
+        finished = sorted(
+            (s.at, u) for u, s in self._playlists.items() if s.done.is_set())
+        for _at, u in finished[: len(self._playlists) - _PLAYLIST_CACHE_MAX]:
+            del self._playlists[u]
 
     def _fetch_segment(self, url: str, headers: dict | None) -> tuple[int, bytes]:
         """One whole-segment GET for the read-ahead, bounded in wall-clock time
