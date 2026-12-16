@@ -199,6 +199,18 @@ responds but has no match for a title is still healthy.
 (closed → half-open → open), then by priority, and drops open ones from the
 fan-out entirely. `anime providers health` shows the live breaker table.
 
+**Tiers, compared as they answer** — playback asks providers a tier at a time
+(the first `parallel` healthy ones, then the rest, then breaker-open ones as a
+last resort) and compares every stream a tier resolves, rather than racing
+them. `ProviderManager.source_tier_matches` hands over a tier as its
+providers' search *tasks*, so each provider is walked the moment its own
+search answers: a provider without the show takes its whole search deadline
+(~3 s) to say so, while a hit usually answers in under one. A perfect source
+(the quality asked for plus real subtitles) ends the comparison at once. After
+a merely good-enough one, the settle window waits for every search to answer
+first, so a slower provider with real subtitles keeps its chance. Within one
+run of episodes the searches and episode lists are reused, never the streams.
+
 **Contract tests** (`tests/contract/`) — a registry-parametrized suite every
 provider/resolver must pass (async signatures, `api_version`, structural
 conformance, unique names), so bundled and third-party plugins are held to the
