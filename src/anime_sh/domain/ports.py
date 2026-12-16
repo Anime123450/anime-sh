@@ -276,6 +276,12 @@ class StreamProxy(Protocol):
 
     def rewrite(self, stream: "Stream") -> "Stream": ...
 
+    def warm(self, stream: "Stream") -> None:
+        """Start fetching what the player will ask for first, in the
+        background, for a stream ``rewrite`` returned. Returns at once; a
+        no-op for a stream that is not proxied."""
+        ...
+
     def stop(self) -> None: ...
 
 

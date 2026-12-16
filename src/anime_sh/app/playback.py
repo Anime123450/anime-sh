@@ -1541,6 +1541,10 @@ class PlaybackService:
             master = None
             play_stream = self._stream_proxy.rewrite(stream) if self._stream_proxy else stream
         play_stream = await self._single_variant(play_stream, audio, master=master)
+        if self._stream_proxy is not None:
+            # The player is launched next; its first requests are these
+            # playlists, so they are on their way before it asks.
+            self._stream_proxy.warm(play_stream)
         if with_skips:
             play_stream = await self._augment_skips(play_stream, anime, episode_number)
         return replace(
