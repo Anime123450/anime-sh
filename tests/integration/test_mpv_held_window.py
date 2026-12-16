@@ -169,3 +169,19 @@ async def test_without_hold_each_play_is_its_own_process(media):
     assert end is not None and end.reason == "eof"
     await h.stop()
     assert player._session is None
+
+
+async def test_a_stream_that_fails_leaves_the_window_for_the_next_one(media):
+    player = MpvPlayer(extra_args=HEADLESS)
+    async with player.hold():
+        bad = await player.play(Stream(url=f"{media.base}/missing.mp4", kind=StreamKind.MP4),
+                                title="Show - Episode 1")
+        ev = await _until(bad, lambda ev: ev.eof)
+        assert ev is not None and ev.reason == "error" and ev.error
+        proc = _session(player).proc
+        await bad.stop()
+        good = await player.play(Stream(url=f"{media.base}/ep1.mp4", kind=StreamKind.MP4),
+                                 title="Show - Episode 1")
+        assert await _until(good, lambda ev: ev.position_s >= 1) is not None
+        assert _session(player).proc is proc  # the fallback loaded into the same window
+        await good.stop()
