@@ -203,7 +203,8 @@ async def test_skip_lookup_does_not_hold_back_the_launch():
 
     _Handle.events = scripted
     try:
-        await svc.play_and_track(_anime(1, mal=52991), 1.0)
+        # Waiting on the lookup before launching would never finish here.
+        await asyncio.wait_for(svc.play_and_track(_anime(1, mal=52991), 1.0), 5)
     finally:
         _Handle.events = original
     assert skips.calls == 1

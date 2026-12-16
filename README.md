@@ -307,7 +307,7 @@ Not a mockup of it.
 |---|---|
 | 🔎 **Forgiving search** | `atack on titan`, `dont toy with me` — it finds them anyway |
 | 🎥 **Plays in mpv** | driven over JSON IPC, and your own mpv config still applies |
-| ⏭️ **Skips intros and outros** | then rolls straight into the next episode |
+| ⏭️ **Skips intros and outros** | then rolls straight into the next episode, in the same window (`>` / `<` jump episodes) |
 | 📚 **Remembers everything** | resume position, history and favourites, in a local database |
 | 🔄 **AniList two-way sync** | finish an episode here and your phone knows |
 | 🧩 **Multiple providers** | fanned out behind circuit breakers, so one site dying is not an outage |
