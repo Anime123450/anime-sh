@@ -185,3 +185,29 @@ async def test_a_stream_that_fails_leaves_the_window_for_the_next_one(media):
         assert await _until(good, lambda ev: ev.position_s >= 1) is not None
         assert _session(player).proc is proc  # the fallback loaded into the same window
         await good.stop()
+
+
+async def test_a_pause_does_not_carry_into_the_next_episode(media):
+    # Pausing, then pressing ">": the next episode must play, not sit paused
+    # at 0 s (which reads as a stream that never started). Volume carries on,
+    # a subtitle delay tuned to the last source does not.
+    player = MpvPlayer(extra_args=HEADLESS)
+    async with player.hold():
+        h1 = await player.play(Stream(url=f"{media.base}/ep1.mp4", kind=StreamKind.MP4),
+                               title="Show - Episode 1")
+        assert await _until(h1, lambda ev: ev.position_s >= 1) is not None
+        session = _session(player)
+        for name, value in (("pause", True), ("volume", 37), ("sub-delay", 0.4),
+                            ("loop-file", "inf"), ("ab-loop-a", 0.5), ("ab-loop-b", 1.5)):
+            session.send(["set_property", name, value])
+        await h1.stop()
+        h2 = await player.play(Stream(url=f"{media.base}/ep2.mp4", kind=StreamKind.MP4),
+                               title="Show - Episode 2")
+        # It plays out to its end: no pause, and no loop to keep it going.
+        ev = await _until(h2, lambda ev: ev.eof, timeout=15)
+        assert ev is not None and ev.reason == "eof"
+        await h2.stop()
+        state = {name: (await session.ask(["get_property", name], 3) or {}).get("data")
+                 for name in ("volume", "sub-delay", "loop-file", "ab-loop-a")}
+        assert state == {"volume": 37.0, "sub-delay": 0.0, "loop-file": False,
+                         "ab-loop-a": "no"}
