@@ -260,3 +260,16 @@ async def test_previous_says_back_to():
     svc.set_on_event(lambda e: events.append(str(getattr(e, "message", e))))
     await svc.play_and_track(_anime(5), 3.0)
     assert any("Back to episode 2/5" in e for e in events)
+
+
+async def test_next_during_the_credits_counts_as_watched():
+    def asked_next_at(pos):
+        return [_Ev(30, 1400, False, False), _Ev(pos, 1400, False, False),
+                _Ev(pos, 1400, False, False, reason="next")]
+
+    for pos, completed in ((700, False), (1290, True)):
+        lib = FakeLibrary()
+        player = _HoldingPlayer([asked_next_at(pos), DONE])
+        await _service(player, library=lib, auto_next=False).play_and_track(_anime(5), 1.0)
+        ep1 = [p for p in lib.saved if p.episode == 1.0]
+        assert ep1[-1].completed is completed, pos
