@@ -9,9 +9,14 @@ import contextlib
 from dataclasses import dataclass
 from typing import AsyncIterator
 
+import pytest
+
+import anime_sh.app.playback as playback_module
 from anime_sh.app.playback import PlaybackService
 from anime_sh.app.providers import ProviderManager
-from anime_sh.domain.models import Anime, AnimeId, SkipRange, SkipTimes, Title
+from anime_sh.domain.models import (
+    Anime, AnimeId, Quality, SkipRange, SkipTimes, Stream, StreamKind, Subtitle, Title,
+)
 from anime_sh.domain.ports import SessionPlayer
 
 from .fakes import FakeLibrary, FakeProvider, FakeResolver
@@ -273,3 +278,138 @@ async def test_next_during_the_credits_counts_as_watched():
         await _service(player, library=lib, auto_next=False).play_and_track(_anime(5), 1.0)
         ep1 = [p for p in lib.saved if p.episode == 1.0]
         assert ep1[-1].completed is completed, pos
+
+
+class _SlowMiss(FakeProvider):
+    """Doesn't carry the show (by default), and takes until ``release`` to say
+    so -- the way a real provider runs out its search deadline on a miss."""
+
+    def __init__(self, name, release: asyncio.Event, *, matches=False, **kw):
+        super().__init__(name, matches=matches, **kw)
+        self._release = release
+
+    async def match(self, anime, audio):
+        await self._release.wait()
+        return await super().match(anime, audio)
+
+
+@pytest.fixture
+def quick_settle(monkeypatch):
+    """The comparison's grace for slower sources, cut so tests don't sit it out."""
+    monkeypatch.setattr(playback_module, "_SCOUT_SETTLE_S", 0.05)
+
+
+class _SubbedResolver(FakeResolver):
+    """1080p with an English subtitle track: nothing can beat it."""
+
+    async def resolve(self, candidate):
+        (stream,) = await super().resolve(candidate)
+        return [Stream(url=stream.url, kind=StreamKind.HLS, quality=Quality.Q1080,
+                       subtitles=(Subtitle(url="https://subs/en.vtt", lang="en"),))]
+
+
+async def test_a_slow_search_does_not_hold_back_a_perfect_source(quick_settle):
+    release = asyncio.Event()
+    slow = _SlowMiss("slow", release)
+    fast = FakeProvider("fast", candidate_hosts=["h"])
+
+    class _Player(_HoldingPlayer):
+        async def play(self, stream, *, title, start_s=0):
+            # Playing while the slow provider is still searching.
+            assert not release.is_set()
+            release.set()
+            return await super().play(stream, title=title, start_s=start_s)
+
+    player = _Player([DONE])
+    svc = PlaybackService(
+        providers=ProviderManager([slow, fast], match_timeout_s=30),
+        resolvers=[_SubbedResolver("h", host="h")],
+        player=player, library=FakeLibrary(), auto_next=False,
+    )
+    # Waiting for the whole tier to match would never finish here.
+    await asyncio.wait_for(svc.play_and_track(_anime(3), 1.0), 5)
+    assert len(player.handles) == 1
+
+
+async def test_a_later_episode_does_not_search_the_first_tier_again():
+    # 'a' carries only episode 1, so episode 2 falls through to tier 2 ('b').
+    a = FakeProvider("a", candidate_hosts=["h"], episodes_for={"a-key": [1.0]})
+    b = FakeProvider("b", candidate_hosts=["h"], episodes_for={"b-key": [1.0, 2.0, 3.0]})
+    player = _HoldingPlayer([DONE, DONE, DONE])
+    lib = FakeLibrary()
+    svc = PlaybackService(
+        providers=ProviderManager([a, b], parallel=1),
+        resolvers=[FakeResolver("h", host="h")],
+        player=player, library=lib, auto_next=True,
+    )
+    await svc.play_and_track(_anime(3), 1.0)
+    assert [h[1] for h in lib.history] == [1.0, 2.0, 3.0]
+    assert a.calls.count("match") == 1
+    assert b.calls.count("match") == 1
+
+
+async def test_searches_still_running_when_the_run_ends_are_cancelled(quick_settle):
+    release = asyncio.Event()  # never set: 'slow' searches forever
+    slow = _SlowMiss("slow", release)
+    fast = FakeProvider("fast", candidate_hosts=["h"])
+    player = _HoldingPlayer([DONE])
+    svc = PlaybackService(
+        providers=ProviderManager([slow, fast], match_timeout_s=30),
+        resolvers=[_SubbedResolver("h", host="h")],
+        player=player, library=FakeLibrary(), auto_next=False,
+    )
+    before = set(asyncio.all_tasks())
+    await asyncio.wait_for(svc.play_and_track(_anime(3), 1.0), 5)
+    await asyncio.sleep(0)
+    left = [t for t in asyncio.all_tasks() - before if not t.done()]
+    assert left == []
+
+
+async def test_a_search_still_running_is_kept_for_the_next_episode(quick_settle):
+    # 'late' answers only between episodes, after episode 1 played from 'fast'
+    # (a perfect source, so nothing waited for 'late') and that comparison
+    # closed. 'fast' has no episode 2, so episode 2 can only come from the
+    # search that was still running -- and it must not be repeated.
+    release = asyncio.Event()
+    late = _SlowMiss("late", release, matches=True, candidate_hosts=["h"])
+    fast = FakeProvider("fast", candidate_hosts=["s"], episodes_for={"fast-key": [1.0]})
+
+    class _Player(_HoldingPlayer):
+        async def show_message(self, text):
+            await super().show_message(text)
+            if text.startswith("Loading episode 2"):
+                release.set()
+
+    player = _Player([DONE, DONE])
+    lib = FakeLibrary()
+    svc = PlaybackService(
+        providers=ProviderManager([late, fast], match_timeout_s=30),
+        resolvers=[FakeResolver("h", host="h"), _SubbedResolver("s", host="s")],
+        player=player, library=lib, auto_next=True,
+    )
+    await asyncio.wait_for(svc.play_and_track(_anime(2), 1.0), 5)
+    assert [(h[1], h[2]) for h in lib.history] == [(1.0, "fast"), (2.0, "late")]
+    assert late.calls.count("match") == 1
+
+
+async def test_a_good_enough_source_still_waits_for_a_slower_search(quick_settle):
+    # 'fast' has 1080p but no subtitle track (maybe hardsubbed): good enough,
+    # not perfect. 'subbed' searches slower than the settle time, then offers
+    # real English subtitles. Starting 'fast' early must not cost 'subbed'
+    # the chance it had when every provider started after the slowest search.
+    class _SlowHit(FakeProvider):
+        async def match(self, anime, audio):
+            await asyncio.sleep(0.3)  # six settle times
+            return await super().match(anime, audio)
+
+    fast = FakeProvider("fast", candidate_hosts=["h"])
+    subbed = _SlowHit("subbed", candidate_hosts=["s"])
+    player = _HoldingPlayer([DONE])
+    lib = FakeLibrary()
+    svc = PlaybackService(
+        providers=ProviderManager([fast, subbed], match_timeout_s=30),
+        resolvers=[FakeResolver("h", host="h"), _SubbedResolver("s", host="s")],
+        player=player, library=lib, auto_next=False,
+    )
+    await asyncio.wait_for(svc.play_and_track(_anime(3), 1.0), 5)
+    assert [h[2] for h in lib.history] == ["subbed"]

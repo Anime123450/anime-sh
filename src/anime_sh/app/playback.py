@@ -205,8 +205,16 @@ class _RunMemo:
 
     anime: str
     audio: Audio
-    tiers: list[list[ProviderRef]] = field(default_factory=list)
+    # Each tier as its providers' matches: futures of a ref (or None), done
+    # or still in flight, so a later episode can wait on the same search.
+    tiers: list[list["asyncio.Future[ProviderRef | None]"]] = field(default_factory=list)
+    asked: set[str] = field(default_factory=set)  # providers those tiers hold
     tiers_done: bool = False
+
+    def cancel(self) -> None:
+        for group in self.tiers:
+            for match in group:
+                match.cancel()
     episodes: dict[tuple[str, str, Audio], list[Episode]] = field(default_factory=dict)
 
 
@@ -290,9 +298,17 @@ class _Scout:
     def __init__(self, svc: "PlaybackService", tier, anime: Anime,
                  episode_number: float, audio: Audio, walk: _Walk, base: int) -> None:
         self._svc = svc
-        self._queue: asyncio.Queue[tuple[int, _Found | None]] = asyncio.Queue()
+        self._queue: asyncio.Queue[tuple[int, object]] = asyncio.Queue()
         self._live: set[int] = set(range(len(tier)))
         self._reported: set[int] = set()
+        # Providers still searching for the show, and when each one's search
+        # came back (a ref handed in directly counts as back at the start).
+        now = asyncio.get_running_loop().time()
+        self._searching: set[int] = {
+            i for i, ref in enumerate(tier) if not isinstance(ref, ProviderRef)}
+        self._searched_at: dict[int, float] = {
+            i: now for i in range(len(tier)) if i not in self._searching}
+        self._last_search = now
         self._tasks = [
             asyncio.create_task(self._run(i, ref, anime, episode_number, audio, walk, base))
             for i, ref in enumerate(tier)
@@ -301,6 +317,21 @@ class _Scout:
     async def _run(self, i, ref, anime, episode_number, audio, walk, base) -> None:
         n = 0
         try:
+            if not isinstance(ref, ProviderRef):
+                match = ref
+                try:
+                    # Shielded: a run may wait on the same search again for its
+                    # next episode, so closing this scout must not cancel it.
+                    ref = await asyncio.shield(match)
+                except asyncio.CancelledError:
+                    if match.cancelled():
+                        return  # the search was called off, not this walk
+                    raise
+                finally:
+                    self._searched(i)
+                if ref is None:
+                    return  # this provider doesn't carry the show
+            walk.matched.add(ref.provider)
             async with contextlib.aclosing(
                 self._svc._walk_ref(ref, anime, episode_number, walk, quiet=True)
             ) as items:
@@ -312,16 +343,25 @@ class _Scout:
                     n += 1
                     await self._queue.put((i, found))
         except Exception as e:  # one provider's crash never ends the comparison
-            log.debug("comparing %s failed: %s", ref.provider, e)
+            log.debug("comparing %s failed: %s", getattr(ref, "provider", "?"), e)
         finally:
             self._queue.put_nowait((i, None))
 
-    def _take(self, entry: tuple[int, _Found | None]) -> _Found | None:
+    def _searched(self, i: int) -> None:
+        if i in self._searching:
+            self._searching.discard(i)
+            self._last_search = self._searched_at[i] = asyncio.get_running_loop().time()
+            self._queue.put_nowait((i, _SEARCHED))  # wakes gather() to re-time its settle
+
+    def _take(self, entry: tuple[int, object]) -> _Found | None:
         i, item = entry
+        if item is _SEARCHED:
+            return None
         if item is None:
             self._live.discard(i)
-        else:
-            self._reported.add(i)
+            return None
+        self._reported.add(i)
+        assert isinstance(item, _Found)
         return item
 
     async def gather(self, satisfied, perfect=lambda _f: False) -> list[_Found]:
@@ -331,14 +371,26 @@ class _Scout:
         provider still working has reported something (a provider's first
         stream is its best ready host) or the short settle time is up.
         Never returns empty while a provider is still working: with nothing
-        found yet, waiting is all there is to do."""
+        found yet, waiting is all there is to do.
+
+        Providers are walked as their searches come back, so a fast one starts
+        sooner than a slow one. The settle never closes while one is still
+        searching, and once all are back it gives the last of them as long to
+        resolve as the satisfying source took after its own search: a slower
+        provider with real subtitles gets the same chance it had when every
+        provider started together, after the slowest search."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + _SCOUT_BUDGET_S
         found: list[_Found] = []
-        settle: float | None = None
+        ok: tuple[float, float] | None = None  # (arrived, took after its search)
         while self._live:
-            if settle is not None and self._live <= self._reported:
-                break  # nobody silent is left to beat what we have
+            settle: float | None = None
+            if ok is not None:
+                if self._live <= self._reported:
+                    break  # nobody silent is left to beat what we have
+                if not self._searching:
+                    arrived, took = ok
+                    settle = max(arrived, self._last_search + took) + _SCOUT_SETTLE_S
             until = deadline if settle is None else min(deadline, settle)
             timeout = until - loop.time() if found else None
             if timeout is not None and timeout <= 0:
@@ -353,8 +405,9 @@ class _Scout:
             found.append(item)
             if perfect(item):
                 break
-            if settle is None and satisfied(item):
-                settle = loop.time() + _SCOUT_SETTLE_S
+            if ok is None and satisfied(item):
+                now = loop.time()
+                ok = (now, now - self._searched_at.get(entry[0], now))
         return found
 
     def drain(self) -> list[_Found]:
@@ -634,14 +687,12 @@ class PlaybackService:
         base = 0
         async with contextlib.aclosing(self._ref_tiers(anime, audio, refs)) as tiers:
             async for tier in tiers:
-                for ref in tier:
-                    walk.matched.add(ref.provider)
                 if not tier:
                     continue
                 if len(tier) > 1:
                     self._emit(
                         f"Episode {_ep_label(anime, episode_number)} — comparing "
-                        f"{len(tier)} sources for the best quality…",
+                        "sources for the best quality…",
                         "status", episode_number,
                     )
                 scout = _Scout(self, tier, anime, episode_number, audio, walk, base)
@@ -826,40 +877,61 @@ class PlaybackService:
 
     async def _ref_tiers(
         self, anime: Anime, audio: Audio, refs
-    ) -> AsyncGenerator[list[ProviderRef], None]:
-        """Provider refs one tier at a time. A pinned source is its own single
-        tier; a manager that can't tier (old/fake) resolves everything at once."""
+    ) -> AsyncGenerator[list["asyncio.Future[ProviderRef | None]"], None]:
+        """Provider matches one tier at a time, each a future of the provider's
+        ref (None when it doesn't carry the show) that may still be in flight,
+        so a provider can be walked the moment its own match lands. A pinned
+        source is its own single tier; a manager that can't tier (old/fake)
+        resolves everything at once."""
         if refs is not None:
-            yield list(refs)
+            yield [_settled(r) for r in refs]
             return
         memo = _RUN.get()
         if memo is not None and (memo.anime, memo.audio) != (_anime_key(anime), audio):
             memo = None
         if memo is not None:
-            # Tiers an earlier episode of this run already matched.
+            # Tiers an earlier episode of this run already asked for.
             for group in list(memo.tiers):
                 yield list(group)
             if memo.tiers_done:
                 return
-        skip = len(memo.tiers) if memo is not None else 0
+        streaming = getattr(self._providers, "source_tier_matches", None)
+        if streaming is not None:
+            unowned: list[asyncio.Future] = []  # no run to hand them on to
+            try:
+                asked = frozenset(memo.asked) if memo is not None else frozenset()
+                async with contextlib.aclosing(streaming(anime, audio, asked=asked)) as groups:
+                    async for group in groups:
+                        matches = [task for _name, task in group]
+                        if memo is not None:
+                            memo.asked.update(name for name, _task in group)
+                            memo.tiers.append(matches)
+                        else:
+                            unowned += matches
+                        yield matches
+                if memo is not None:
+                    memo.tiers_done = True
+            finally:
+                for match in unowned:
+                    match.cancel()
+            return
         tiers = getattr(self._providers, "source_tiers", None)
         if tiers is None:
-            if skip:
-                return
-            group = list(await self._providers.resolve_sources(anime, audio))
+            group = [_settled(r) for r in await self._providers.resolve_sources(anime, audio)]
             if memo is not None:
                 memo.tiers.append(group)
                 memo.tiers_done = True
             yield group
             return
+        # A manager that matches a whole tier before answering: asking again
+        # repeats the earlier tiers' searches, so drop what was already played.
         async with contextlib.aclosing(tiers(anime, audio)) as groups:
-            index = 0
-            async for group in groups:
-                index += 1
-                if index <= skip:
-                    continue  # replayed above
+            async for found in groups:
+                fresh = [r for r in found if memo is None or r.provider not in memo.asked]
+                group = [_settled(r) for r in fresh]
                 if memo is not None:
-                    memo.tiers.append(list(group))
+                    memo.asked.update(r.provider for r in fresh)
+                    memo.tiers.append(group)
                 yield group
             if memo is not None:
                 memo.tiers_done = True
@@ -1271,11 +1343,13 @@ class PlaybackService:
         otherwise it fans out across providers.
         """
         number = episode_number
-        run = _RUN.set(_RunMemo(_anime_key(anime), audio))
+        memo = _RunMemo(_anime_key(anime), audio)
+        run = _RUN.set(memo)
         try:
             await self._play_run(anime, number, audio=audio, source=source)
         finally:
             _RUN.reset(run)
+            memo.cancel()  # searches nobody waited for
 
     async def _play_run(
         self, anime: Anime, number: float, *, audio: Audio, source: SourceOption | None,
@@ -1698,6 +1772,17 @@ def _is_complete(ev) -> bool:
 
 def _find_episode(episodes: list[Episode], number: float) -> Episode | None:
     return next((e for e in episodes if e.number == number), None)
+
+
+# Queued by a scout when a provider's search comes back (see _Scout._searched).
+_SEARCHED = object()
+
+
+def _settled(ref: "ProviderRef | None") -> "asyncio.Future[ProviderRef | None]":
+    """A match that is already known, in the shape of one still in flight."""
+    future: asyncio.Future[ProviderRef | None] = asyncio.get_running_loop().create_future()
+    future.set_result(ref)
+    return future
 
 
 def _previous(number: float) -> float:

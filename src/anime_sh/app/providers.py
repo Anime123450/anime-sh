@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Collection
 from datetime import datetime, timezone
 
 from ..domain.errors import ProviderError, ProviderTimeout
@@ -156,6 +156,30 @@ class ProviderManager:
         for group in (tier1, tier2, parked):
             if group:
                 yield await self._match_group(group, anime, audio)
+
+    async def source_tier_matches(
+        self, anime: Anime, audio: Audio = Audio.SUB, *,
+        asked: Collection[str] = (),
+    ) -> AsyncIterator[list[tuple[str, "asyncio.Task[ProviderRef | None]"]]]:
+        """:meth:`source_tiers`, with each tier handed over the moment its
+        matches *start*: ``(provider name, task)`` per provider, the task
+        resolving to its ref or None. A consumer can start on a provider as
+        soon as that one has matched, instead of waiting out the tier's slowest
+        -- and a provider that does not carry the show takes its full search
+        deadline (about 3 s) to say so, while a hit typically takes under one.
+
+        Providers named in ``asked`` are left out (a run that already matched
+        them). Tasks the consumer stops waiting for are its to cancel.
+        """
+        tier1, tier2, parked = await self._plan(anime, audio)
+        match = self._match_guarded if self._health is None else self._match_recorded
+        for group in (tier1, tier2, parked):
+            group = [p for p in group if p.name not in asked]
+            if group:
+                yield [
+                    (p.name, asyncio.ensure_future(match(p, anime, audio)))
+                    for p in group
+                ]
 
     async def resolve_sources(
         self, anime: Anime, audio: Audio = Audio.SUB
