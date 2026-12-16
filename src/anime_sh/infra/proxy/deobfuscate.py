@@ -59,7 +59,15 @@ _STREAM_CHUNK = 64 * 1024
 # for minutes. A slow attempt is also raced by a second one long before this
 # (see prefetch.HEDGE_AFTER_S); the deadline only bounds how long it lingers.
 _SEGMENT_DEADLINE_S = 60.0
-_SEGMENT_TIMEOUT = httpx.Timeout(10.0)
+# Connecting to these CDNs is 0.2 s of TCP and usually 0.4-0.7 s of TLS, but
+# about one handshake in four takes over 2 s and a few stall for 10-20 s. A
+# fresh connection is almost always quick, so a connect -- TCP and TLS -- not
+# done in _CONNECT_TIMEOUT_S is given up; the proxy's own retry (a playlist's
+# direct fetch, the prefetcher's next attempt, mpv asking again) then starts a
+# new one, instead of playback waiting out the whole request timeout. 6 s lets
+# through every slow handshake measured that did finish.
+_CONNECT_TIMEOUT_S = 6.0
+_SEGMENT_TIMEOUT = httpx.Timeout(10.0, connect=_CONNECT_TIMEOUT_S)
 
 # Playlists (and AES keys) fetched once and shared. mpv works through a stream
 # one request at a time: the video playlist, its key, a segment, then the audio
@@ -237,7 +245,8 @@ class DeobfuscatingProxy:
     @staticmethod
     def _new_client() -> httpx.Client:
         return httpx.Client(
-            headers={"User-Agent": AGENT}, follow_redirects=True, timeout=25
+            headers={"User-Agent": AGENT}, follow_redirects=True,
+            timeout=httpx.Timeout(25.0, connect=_CONNECT_TIMEOUT_S),
         )
 
     # -- public API --------------------------------------------------------- #
