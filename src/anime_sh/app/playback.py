@@ -197,6 +197,23 @@ _ACTIVE: "ContextVar[tuple[object, PlaybackSettings] | None]" = ContextVar(
 
 
 @dataclass(slots=True)
+class _RunMemo:
+    """What one run of episodes (``play_and_track`` and the episodes it rolls
+    on to) learns once and reuses: which providers carry the show, and each
+    one's episode list. Without it every episode searched every provider
+    again (about 3 s) before a single source was compared."""
+
+    anime: str
+    audio: Audio
+    tiers: list[list[ProviderRef]] = field(default_factory=list)
+    tiers_done: bool = False
+    episodes: dict[tuple[str, str, Audio], list[Episode]] = field(default_factory=dict)
+
+
+_RUN: "ContextVar[_RunMemo | None]" = ContextVar("anime_sh_playback_run", default=None)
+
+
+@dataclass(slots=True)
 class _Walk:
     """What one fallback walk has seen -- shared by the candidate walk and the
     play loop, and turned into a :class:`NoStreamsFound` if nothing plays."""
@@ -815,13 +832,37 @@ class PlaybackService:
         if refs is not None:
             yield list(refs)
             return
+        memo = _RUN.get()
+        if memo is not None and (memo.anime, memo.audio) != (_anime_key(anime), audio):
+            memo = None
+        if memo is not None:
+            # Tiers an earlier episode of this run already matched.
+            for group in list(memo.tiers):
+                yield list(group)
+            if memo.tiers_done:
+                return
+        skip = len(memo.tiers) if memo is not None else 0
         tiers = getattr(self._providers, "source_tiers", None)
         if tiers is None:
-            yield list(await self._providers.resolve_sources(anime, audio))
+            if skip:
+                return
+            group = list(await self._providers.resolve_sources(anime, audio))
+            if memo is not None:
+                memo.tiers.append(group)
+                memo.tiers_done = True
+            yield group
             return
         async with contextlib.aclosing(tiers(anime, audio)) as groups:
+            index = 0
             async for group in groups:
+                index += 1
+                if index <= skip:
+                    continue  # replayed above
+                if memo is not None:
+                    memo.tiers.append(list(group))
                 yield group
+            if memo is not None:
+                memo.tiers_done = True
 
     async def _walk_ref(
         self, ref: ProviderRef, anime: Anime, episode_number: float, walk: _Walk,
@@ -829,14 +870,19 @@ class PlaybackService:
     ):
         """One provider's share of the walk: list episodes, find this one, ask
         for its hosts, resolve them. Every dead end is an attempt on ``walk``."""
+        remembered = self._remembered(ref)
         try:
             episodes = await self._episodes_for(ref, anime.id)
+            episode = _find_episode(episodes, episode_number)
+            if episode is None and remembered:
+                # Listed earlier in this run; the episode may have aired since.
+                episodes = await self._episodes_for(ref, anime.id, fresh=True)
+                episode = _find_episode(episodes, episode_number)
         except Exception as e:  # the walk goes on; this provider just can't say  # noqa: BLE001
             walk.list_failed.add(ref.provider)
             self._note(walk, ref.provider, None, "episodes_failed", _why(e), quiet=quiet)
             await self._charge(walk, ref.provider)
             return
-        episode = _find_episode(episodes, episode_number)
         if episode is None:
             # A provider that simply doesn't carry the episode is healthy --
             # otherwise every niche title would trip every breaker.
@@ -1225,6 +1271,15 @@ class PlaybackService:
         otherwise it fans out across providers.
         """
         number = episode_number
+        run = _RUN.set(_RunMemo(_anime_key(anime), audio))
+        try:
+            await self._play_run(anime, number, audio=audio, source=source)
+        finally:
+            _RUN.reset(run)
+
+    async def _play_run(
+        self, anime: Anime, number: float, *, audio: Audio, source: SourceOption | None,
+    ) -> None:
         with self._session():  # one player and one set of settings throughout
             player = self._player
             # A player that can keep its window open plays the run like a
@@ -1244,7 +1299,8 @@ class PlaybackService:
                         number = _previous(number)
                     else:
                         break
-                    self._emit(f"Next episode: {_ep_label(anime, number)}", "next_episode", number)
+                    lead = "Back to episode" if step == "prev" else "Next episode:"
+                    self._emit(f"{lead} {_ep_label(anime, number)}", "next_episode", number)
                     await self._show(player, f"Loading episode {_ep_label(anime, number)}…")
 
     @staticmethod
@@ -1592,9 +1648,21 @@ class PlaybackService:
             )
         )
 
-    async def _episodes_for(self, ref, anime_id) -> list[Episode]:
-        """A provider's episodes within its deadline; raises when it can't say."""
-        return await self._providers.episodes_for(ref, anime_id)
+    async def _episodes_for(self, ref, anime_id, *, fresh: bool = False) -> list[Episode]:
+        """A provider's episodes within its deadline; raises when it can't say.
+        Within a run a list is fetched once (``fresh`` fetches it again)."""
+        memo = _RUN.get()
+        key = (ref.provider, ref.anime_key, ref.audio)
+        if memo is not None and not fresh and key in memo.episodes:
+            return memo.episodes[key]
+        episodes = await self._providers.episodes_for(ref, anime_id)
+        if memo is not None:
+            memo.episodes[key] = list(episodes)
+        return episodes
+
+    def _remembered(self, ref) -> bool:
+        memo = _RUN.get()
+        return memo is not None and (ref.provider, ref.anime_key, ref.audio) in memo.episodes
 
     async def _episodes(self, ref, anime_id) -> list[Episode]:
         """Like :meth:`_episodes_for`, but a provider that can't say lists none."""

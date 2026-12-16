@@ -208,3 +208,54 @@ async def test_skip_lookup_does_not_hold_back_the_launch():
         _Handle.events = original
     assert skips.calls == 1
     assert player.handles[0].seeks == [90]
+
+
+async def test_a_run_searches_providers_and_lists_episodes_once():
+    provider = FakeProvider("p", candidate_hosts=["h"],
+                            episodes_for={"p-key": [1.0, 2.0, 3.0]})
+    player = _HoldingPlayer([DONE, DONE, DONE])
+    svc = PlaybackService(
+        providers=ProviderManager([provider]),
+        resolvers=[FakeResolver("h", host="h")],
+        player=player, library=FakeLibrary(), auto_next=True,
+    )
+    await svc.play_and_track(_anime(3), 1.0)
+    assert len(player.handles) == 3
+    assert provider.calls.count("match") == 1
+    assert provider.calls.count("episodes") == 1
+    assert provider.calls.count("candidates") == 3  # streams are never reused
+
+    # A new run starts fresh.
+    player._per_episode = [DONE]
+    await svc.play_and_track(_anime(3), 3.0)
+    assert provider.calls.count("match") == 2
+
+
+async def test_an_episode_that_aired_during_the_run_is_found():
+    class Airing(FakeProvider):
+        async def episodes(self, ref, anime_id):
+            eps = await super().episodes(ref, anime_id)
+            # Episode 2 shows up only on the second listing.
+            return eps if self.calls.count("episodes") > 1 else eps[:1]
+
+    provider = Airing("p", candidate_hosts=["h"], episodes_for={"p-key": [1.0, 2.0]})
+    player = _HoldingPlayer([DONE, DONE])
+    lib = FakeLibrary()
+    svc = PlaybackService(
+        providers=ProviderManager([provider]),
+        resolvers=[FakeResolver("h", host="h")],
+        player=player, library=lib, auto_next=True,
+    )
+    await svc.play_and_track(_anime(2), 1.0)
+    assert [h[1] for h in lib.history] == [1.0, 2.0]
+    assert provider.calls.count("episodes") == 2
+
+
+async def test_previous_says_back_to():
+    asked_prev = [_Ev(30, 1400, False, False), _Ev(31, 1400, False, False, reason="prev")]
+    player = _HoldingPlayer([asked_prev, DONE])
+    events = []
+    svc = _service(player, auto_next=False)
+    svc.set_on_event(lambda e: events.append(str(getattr(e, "message", e))))
+    await svc.play_and_track(_anime(5), 3.0)
+    assert any("Back to episode 2/5" in e for e in events)
