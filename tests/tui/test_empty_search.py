@@ -16,6 +16,7 @@ from anime_sh.tui import AnimeShApp, TuiServices
 from anime_sh.tui.cards import Shelf
 
 from .test_app import FakeLibrary, FakeMetadata, FakePlayback, FakeSearch, _noop
+from .workers import wait_for_workers
 
 
 class EmptySearch(FakeSearch):
@@ -37,13 +38,13 @@ async def _type(pilot, app, text: str) -> None:
     await pilot.pause()
     # The search is debounced by 0.3s; wait it out, then let the worker land.
     await asyncio.sleep(0.5)
-    await app.workers.wait_for_complete()
+    await wait_for_workers(app)
     await pilot.pause()
 
 
 async def _settle(app, pilot) -> None:
     await pilot.pause()
-    await app.workers.wait_for_complete()
+    await wait_for_workers(app)
     await pilot.pause()
 
 

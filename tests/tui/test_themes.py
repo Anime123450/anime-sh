@@ -12,6 +12,7 @@ from rich.color import Color
 
 from anime_sh.theme_names import ALL_THEMES, BUILTIN_THEMES, OWN_THEMES
 from anime_sh.tui.themes import THEMES
+from .workers import wait_for_workers
 
 
 def _luminance(value: str) -> float:
@@ -156,10 +157,10 @@ async def _open_picker(app, pilot):
     from anime_sh.tui.screens.settings import SettingsScreen, ThemeRow
 
     await pilot.pause()
-    await app.workers.wait_for_complete()
+    await wait_for_workers(app)
     await pilot.press("t")
     await pilot.pause()
-    await app.workers.wait_for_complete()
+    await wait_for_workers(app)
     await pilot.pause()
     assert isinstance(app.screen, SettingsScreen), (
         f"pressing t opened {type(app.screen).__name__}"

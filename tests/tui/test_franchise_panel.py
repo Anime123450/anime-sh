@@ -26,6 +26,7 @@ from anime_sh.tui.screens.detail import DetailScreen
 from anime_sh.tui.widgets import EpisodeItem
 
 from .test_app import FakeLibrary, FakeMetadata, FakePlayback, FakeSearch, _anime, _noop
+from .workers import wait_for_workers
 
 
 class FakeFranchiseService:
@@ -77,7 +78,7 @@ async def _open_detail(app, pilot, show):
     d = DetailScreen(show)
     await app.push_screen(d)
     await pilot.pause()
-    await app.workers.wait_for_complete()
+    await wait_for_workers(app)
     await pilot.pause()
     return d
 
@@ -204,7 +205,7 @@ async def test_enter_on_franchise_row_pushes_detail():
         fp_lv.index = 1  # Select S2
         await pilot.press("enter")
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
 
         assert isinstance(app.screen, DetailScreen)
@@ -239,7 +240,7 @@ async def test_w_on_franchise_row_confirms_and_marks_watched():
         # Confirm
         await pilot.press("enter")
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
 
         assert app.screen is d
@@ -264,7 +265,7 @@ async def test_w_on_episode_row_confirms_and_marks_up_to_number():
         assert isinstance(app.screen, ConfirmScreen)
         await pilot.press("enter")
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
 
         assert app.screen is d

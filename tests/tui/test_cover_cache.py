@@ -9,6 +9,7 @@ from anime_sh.tui import coverart
 from anime_sh.tui.coverart import BoundedCache, cover_known_missing, fetch_cover
 
 from .test_home_design import _app, _settle
+from .workers import wait_for_workers
 
 
 def test_bounded_cache_evicts_least_recently_used():
@@ -90,7 +91,7 @@ async def _home_after(monkeypatch, *, missing: bool):
     app = _app()
     async with app.run_test(size=(200, 50)) as pilot:
         await _settle(app, pilot)
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         return app.screen
 
 

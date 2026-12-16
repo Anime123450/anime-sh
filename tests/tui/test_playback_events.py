@@ -18,6 +18,7 @@ from .test_app import (
     _anime,
     _noop,
 )
+from .workers import wait_for_workers
 
 
 async def _open(eps=5):
@@ -31,7 +32,7 @@ async def _open(eps=5):
 
 async def _settle(app, pilot):
     await pilot.pause()
-    await app.workers.wait_for_complete()
+    await wait_for_workers(app)
     await pilot.pause()
 
 

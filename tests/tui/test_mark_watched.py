@@ -16,6 +16,7 @@ from .test_app import (
     _anime,
     _noop,
 )
+from .workers import wait_for_workers
 
 
 class GatedLibrary(FakeLibrary):
@@ -53,7 +54,7 @@ async def _detail(app, pilot):
     d = DetailScreen(_anime(1, "Frieren", eps=5))
     await app.push_screen(d)
     await pilot.pause()
-    await app.workers.wait_for_complete()
+    await wait_for_workers(app)
     return d
 
 
@@ -72,7 +73,7 @@ async def test_a_marks_refresh_does_not_cancel_a_mark_write():
         d.refresh_marks()
         await pilot.pause()
         lib.gate.set()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         assert lib.cancelled == 0 and lib.finished == 1
         assert "Marked up to Episode 3 as watched" in _messages(app)
@@ -87,7 +88,7 @@ async def test_two_quick_marks_both_land():
         d._mark_episodes_up_to(4)
         await pilot.pause()
         lib.gate.set()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         assert lib.cancelled == 0 and lib.finished == 2
 
 
@@ -98,7 +99,7 @@ async def test_failed_write_does_not_say_marked():
     async with app.run_test() as pilot:
         d = await _detail(app, pilot)
         d._mark_episodes_up_to(3)
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         msgs = _messages(app)
         assert any("Could not mark episode: disk full" in m for m in msgs)
         assert not any(m.startswith("Marked") for m in msgs)
@@ -111,7 +112,7 @@ async def test_nothing_written_says_why_instead_of_marked():
     async with app.run_test() as pilot:
         d = await _detail(app, pilot)
         d._mark_episodes_up_to(3)
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         msgs = _messages(app)
         assert any(m.startswith("Nothing was saved") for m in msgs)
         assert not any(m.startswith("Marked") for m in msgs)
@@ -132,7 +133,7 @@ async def test_missing_library_says_why_instead_of_marked():
     async with app.run_test() as pilot:
         d = await _detail(app, pilot)
         d._mark_episodes_up_to(3)
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         msgs = _messages(app)
         assert any(m.startswith("Nothing was saved") for m in msgs)
         assert not any(m.startswith("Marked") for m in msgs)

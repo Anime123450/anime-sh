@@ -27,6 +27,7 @@ from anime_sh.tui.screens.sources import SourcesScreen
 from anime_sh.tui.widgets import SourceItem
 
 from .test_app import FakeLibrary, FakeMetadata, FakePlayback, FakeSearch, _anime, _make_app, _noop
+from .workers import wait_for_workers
 
 
 @pytest.fixture
@@ -57,7 +58,7 @@ async def _open(app, pilot, show):
     d = DetailScreen(show)
     await app.push_screen(d)
     await pilot.pause()
-    await app.workers.wait_for_complete()
+    await wait_for_workers(app)
     await pilot.pause()
     return d
 
@@ -231,7 +232,7 @@ async def test_s_opens_a_picker_whose_choice_pins_the_source_without_a_second_de
         assert d.source is None
         await pilot.press("s")
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         assert isinstance(app.screen, SourcesScreen)
         rows = app.screen.query_one("#sources", ListView).children
@@ -241,7 +242,7 @@ async def test_s_opens_a_picker_whose_choice_pins_the_source_without_a_second_de
         # Row 0 is "Automatic"; the second source is two steps down.
         await pilot.press("down", "down", "enter")
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
 
         assert app.screen is d, "choosing pushed another screen"
@@ -257,7 +258,7 @@ async def test_escape_in_the_picker_changes_nothing():
         d = await _open(app, pilot, _show(eps=12))
         await pilot.press("s")
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.press("escape")
         await pilot.pause()
         assert app.screen is d and d.source is None
@@ -270,7 +271,7 @@ async def test_picker_columns_line_up():
         await _open(app, pilot, _show(eps=12))
         await pilot.press("s")
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         rows = [r for r in app.screen.query(SourceItem)]
         plain = [str(r.query_one("Static").render()) for r in rows]
@@ -292,7 +293,7 @@ async def test_a_dubless_title_offers_the_sub_fallback_from_the_detail_screen():
         d = await _open(app, pilot, _show(eps=12))
         await pilot.press("s")
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         assert "No English-dub source" in str(
             app.screen.query_one("#sources-status").render())
@@ -318,7 +319,7 @@ async def test_next_season_opens_the_detail_screen_directly():
         await _open(app, pilot, _show(eps=12))
         await pilot.press("n")
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         assert isinstance(app.screen, DetailScreen)
         assert app.screen.anime.id.anilist == 2

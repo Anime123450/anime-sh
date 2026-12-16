@@ -21,6 +21,7 @@ import pytest
 
 from anime_sh.domain.models import Anime, AnimeId, Format, Status, Title
 from anime_sh.tui.preview import action, facts, lines
+from .workers import wait_for_workers
 
 NOW = datetime.now(timezone.utc)
 
@@ -149,7 +150,7 @@ async def test_walking_the_cursor_fetches_nothing(monkeypatch):
         for key in ("right", "right", "left", "down", "right", "up"):
             await pilot.press(key)
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         assert not seen, (
             f"{len(seen)} covers requested while the cursor was moving: {seen}"
         )

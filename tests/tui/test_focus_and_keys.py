@@ -24,6 +24,7 @@ from anime_sh.tui import AnimeShApp, TuiServices
 from anime_sh.tui.cards import Shelf
 
 from .test_app import FakeLibrary, FakeMetadata, FakePlayback, FakeSearch, _noop
+from .workers import wait_for_workers
 
 
 def _app() -> AnimeShApp:
@@ -35,7 +36,7 @@ def _app() -> AnimeShApp:
 
 async def _settle(app, pilot) -> None:
     await pilot.pause()
-    await app.workers.wait_for_complete()
+    await wait_for_workers(app)
     await pilot.pause()
 
 
