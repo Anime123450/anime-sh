@@ -21,6 +21,34 @@ The choice applies to the **next episode you start**. An episode that is
 already playing keeps its player, and auto-next keeps it for the episodes it
 rolls on to. The same goes for quality, skipping and auto-next itself.
 
+## One mpv window for the whole run
+
+With mpv, the episodes you watch in one go play in **one window**, like a
+playlist: when an episode ends and auto-next rolls on, the next one loads into
+the same window ("Loading episode 4/12…" shows while its source resolves)
+instead of the window closing and a new one opening. The window closes when
+the run ends: the last episode, auto-next off, or you close it yourself.
+
+In that window:
+
+| Key | Does |
+|---|---|
+| `>` or `Enter` | Skip to the next episode (even with auto-next off). Progress on this one is saved, so it resumes where you left it. |
+| `<` | Back to the previous episode. |
+| `q` / closing the window | Stop, as before. |
+
+These are mpv's own playlist keys, which did nothing when every episode was a
+playlist of one. On the last episode, `>` says "No next episode" and keeps
+playing.
+
+Each episode keeps its own stream settings (headers, referrer, separate audio,
+resume position), so episodes from different sources mix freely in one window.
+The subtitle is added a moment after the video starts rather than before it,
+so a slow subtitle host never holds back the first frame.
+
+Needs mpv 0.38 or newer. An older mpv opens a window per episode, as before.
+VLC always does.
+
 ## Where VLC is looked for
 
 1. `player.vlc_path`, if set. A file or the folder it sits in both work:

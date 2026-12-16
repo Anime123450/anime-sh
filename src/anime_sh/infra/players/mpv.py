@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import queue as _queue
+import re
 import shutil
 import subprocess
 import sys
@@ -313,19 +314,244 @@ _QUIT_GRACE_S = 1.0
 _TERMINATE_GRACE_S = 1.5
 
 
+async def _wait_proc(proc: subprocess.Popen, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while proc.poll() is None:
+        if time.monotonic() >= deadline:
+            return False
+        await asyncio.sleep(0.05)
+    return True
+
+
+# Keys that ask a held window for another episode. They are mpv's own
+# playlist keys, which did nothing when every episode was a one-file playlist.
+_SESSION_KEYS = ((">", "next"), ("ENTER", "next"), ("<", "prev"))
+_CLIENT = "anime-sh"
+
+
+class _Session:
+    """One mpv kept open (``--idle``) that plays file after file in a window.
+
+    Only one handle reads its event queue at a time (``busy``); the IPC stream
+    is shared, so each handle picks out its own playlist entry.
+    """
+
+    def __init__(self, proc: subprocess.Popen, ipc: _AsyncIpc | _ThreadedPipeIpc) -> None:
+        self.proc = proc
+        self.ipc = ipc
+        self.queue = ipc.queue
+        self.busy = False
+        self.dead = False
+        self.paused = False
+        self._last_id = 1000
+
+    def alive(self) -> bool:
+        return not self.dead and self.proc.poll() is None
+
+    def request_id(self) -> int:
+        self._last_id += 1
+        return self._last_id
+
+    def send(self, command, request_id: int | None = None) -> None:
+        msg: dict = {"command": command}
+        if request_id is not None:
+            msg["request_id"] = request_id
+        self.ipc.send(msg)
+
+    async def ask(self, command, timeout: float) -> dict | None:
+        """Send ``command`` and return its reply, dropping anything else that
+        arrives. Only for when no handle is reading the queue."""
+        rid = self.request_id()
+        self.send(command, rid)
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            try:
+                msg = await asyncio.wait_for(self.queue.get(), remaining)
+            except (asyncio.TimeoutError, TimeoutError):
+                return None
+            if msg is None:
+                self.queue.put_nowait(None)
+                self.dead = True
+                return None
+            if msg.get("request_id") == rid:
+                return msg
+
+    def kill(self) -> None:
+        self.dead = True
+        _kill(self.proc)
+        self.ipc.close()
+
+    async def close(self) -> None:
+        """Quit mpv; terminate it after a short grace, then kill it."""
+        try:
+            if self.proc.poll() is None:
+                self.send(["quit"])
+                if not await _wait_proc(self.proc, _QUIT_GRACE_S):
+                    with contextlib.suppress(OSError):
+                        self.proc.terminate()
+                    await _wait_proc(self.proc, _TERMINATE_GRACE_S)
+        finally:
+            self.kill()
+
+
+_ANY_ENTRY = -1  # the load reply named no playlist entry: accept any
+
+
+class _FileState:
+    """How far one file in a held window has got."""
+
+    __slots__ = ("position", "duration", "started", "progressed")
+
+    def __init__(self) -> None:
+        self.position = 0
+        self.duration = 0
+        self.started = False  # mpv began this file (start-file)
+        self.progressed = False  # a frame past 0 s was shown
+
+
 class MpvPlaybackHandle:
-    def __init__(self, proc: subprocess.Popen, transport: _AsyncIpc | _ThreadedPipeIpc) -> None:
+    def __init__(
+        self, proc: subprocess.Popen, transport: _AsyncIpc | _ThreadedPipeIpc, *,
+        session: _Session | None = None, load_id: int | None = None,
+        subtitle: "asyncio.Future | None" = None,
+    ) -> None:
         self._proc = proc
         self._t = transport
         self._queue = transport.queue
         self._stopping = False
+        # Held-window mode: this handle is one file in a longer-lived mpv.
+        self._session = session
+        self._load_id = load_id
+        self._entry: int | None = None
+        self._ended = False
+        self._subtitle = subtitle
+        self._sub_sender: asyncio.Task | None = None
+        self._state = _FileState()
 
     def _send(self, *command) -> None:
         # Never blocks and never raises: a command to an mpv that is already
         # gone is simply dropped.
         self._t.send({"command": list(command)})
 
-    async def events(self) -> AsyncIterator[MpvEvent]:
+    def events(self) -> AsyncIterator[MpvEvent]:
+        if self._session is not None:
+            return self._session_events()
+        return self._process_events()
+
+    async def _session_events(self) -> AsyncIterator[MpvEvent]:
+        """Events of this file in a held window.
+
+        Everything before mpv acknowledges this load belongs to an earlier
+        episode, as does any event of another playlist entry; both are skipped.
+        The session observes time-pos/duration/pause once, when it opens.
+        """
+        s = self._session
+        assert s is not None
+        st = self._state  # on the handle, so a second events() call picks up
+
+        def mine(msg: dict) -> bool:
+            return self._entry == _ANY_ENTRY or msg.get("playlist_entry_id") == self._entry
+
+        while True:
+            msg = await self._queue.get()
+            if msg is None:  # mpv is gone (closed window, crash)
+                self._queue.put_nowait(None)
+                s.dead = True
+                self._ended = True
+                if self._stopping:
+                    reason, error = "stop", None
+                elif st.progressed:
+                    reason, error = "disconnect", None
+                else:
+                    reason, error = "error", "mpv closed before playback started"
+                yield MpvEvent(st.position, st.duration, s.paused, eof=True, reason=reason,
+                              error=error)
+                return
+            event = msg.get("event")
+            if event == "property-change" and msg.get("name") == "pause":
+                s.paused = bool(msg.get("data"))
+            if self._entry is None:
+                if self._load_id is None or msg.get("request_id") != self._load_id:
+                    continue
+                if msg.get("error") != "success":
+                    self._ended = True
+                    error = f"mpv refused the stream ({msg.get('error')})"
+                    log.info("mpv: %s", error)
+                    yield MpvEvent(0, 0, s.paused, eof=True, reason="error", error=error)
+                    return
+                data = msg.get("data") or {}
+                self._entry = data.get("playlist_entry_id", _ANY_ENTRY) \
+                    if isinstance(data, dict) else _ANY_ENTRY
+                continue
+            if event == "start-file":
+                st.started = st.started or mine(msg)
+                continue
+            if event == "end-file":
+                if not mine(msg):
+                    continue
+                self._ended = True
+                reason = msg.get("reason", "eof")
+                if reason == "quit":  # the window is closing: never load into it again
+                    s.dead = True
+                error = None
+                if reason == "error":
+                    error = str(msg.get("file_error") or "unknown error")
+                    log.info("mpv could not play the stream: %s", error)
+                yield MpvEvent(st.position, st.duration, s.paused, eof=True, reason=reason,
+                               error=error)
+                return
+            if event == "shutdown":
+                self._ended = True
+                s.dead = True
+                yield MpvEvent(st.position, st.duration, s.paused, eof=True, reason="quit")
+                return
+            if not st.started:
+                continue
+            if event == "client-message":
+                # A request, not an ending: the caller decides whether there is
+                # an episode to go to, then stops this one. Ignored until the
+                # episode shows a frame, so a key pressed while it loads
+                # cannot pass for a stream that never started.
+                args = msg.get("args") or []
+                if st.progressed and len(args) >= 2 and args[0] == _CLIENT \
+                        and args[1] in ("next", "prev"):
+                    yield MpvEvent(st.position, st.duration, s.paused, eof=False,
+                                   reason=args[1])
+            elif event == "file-loaded":
+                if self._subtitle is not None and self._sub_sender is None:
+                    self._sub_sender = asyncio.ensure_future(self._add_subtitle())
+            elif event == "property-change":
+                name, value = msg.get("name"), msg.get("data")
+                if name == "time-pos" and value is not None:
+                    second = int(value)
+                    if second == st.position and st.progressed:
+                        continue
+                    st.position = second
+                    if st.position > 0 and not st.progressed:
+                        st.progressed = True
+                        self._send("show-text", "", 1)  # clear "Loading episode …"
+                    yield MpvEvent(st.position, st.duration, s.paused, eof=False)
+                elif name == "duration" and value is not None:
+                    st.duration = int(value)
+
+    async def _add_subtitle(self) -> None:
+        """Attach the subtitle once the file is open, so fetching it never
+        holds back the first frame (mpv opened a ``--sub-file`` URL before it
+        showed any video)."""
+        try:
+            track = await self._subtitle
+        except Exception as e:  # noqa: BLE001 -- no subtitle beats no episode
+            log.debug("subtitle unavailable: %s", e)
+            return
+        if track is None or self._ended or self._stopping:
+            return
+        path, title, lang = track
+        self._send("sub-add", path, "select", title, *([lang] if lang else []))
+
+    async def _process_events(self) -> AsyncIterator[MpvEvent]:
         # Observe the properties we care about; mpv pushes changes.
         self._send("observe_property", 1, "time-pos")
         self._send("observe_property", 2, "duration")
@@ -385,12 +611,57 @@ class MpvPlaybackHandle:
         self._send("seek", seconds, "absolute")
 
     async def _wait_exit(self, timeout: float) -> bool:
+        return await _wait_proc(self._proc, timeout)
+
+    async def _await_end(self, timeout: float) -> bool:
+        """Read the shared queue until this file's ``end-file``; False if mpv
+        did not get there in ``timeout`` (or went away)."""
         deadline = time.monotonic() + timeout
-        while self._proc.poll() is None:
-            if time.monotonic() >= deadline:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 return False
-            await asyncio.sleep(0.05)
-        return True
+            try:
+                msg = await asyncio.wait_for(self._queue.get(), remaining)
+            except (asyncio.TimeoutError, TimeoutError):
+                return False
+            if msg is None:
+                self._queue.put_nowait(None)
+                return False
+            if self._entry is None and msg.get("request_id") == self._load_id:
+                if msg.get("error") != "success":
+                    return True  # it never loaded, so there is nothing to stop
+                data = msg.get("data") or {}
+                self._entry = data.get("playlist_entry_id", _ANY_ENTRY) \
+                    if isinstance(data, dict) else _ANY_ENTRY
+                continue
+            if msg.get("event") == "end-file" and (
+                self._entry in (None, _ANY_ENTRY)
+                or msg.get("playlist_entry_id") == self._entry
+            ):
+                return True
+
+    async def _stop_file(self) -> None:
+        """Held window: end this file but keep the window for the next one.
+        An mpv that will not stop in time is killed; the next play opens a new
+        window."""
+        s = self._session
+        assert s is not None
+        for task in (self._subtitle, self._sub_sender):
+            if task is not None and not task.done():
+                task.cancel()
+        try:
+            if not self._ended and s.alive():
+                self._send("stop")
+                if await self._await_end(_QUIT_GRACE_S + _TERMINATE_GRACE_S):
+                    self._ended = True
+                else:
+                    s.kill()
+        except BaseException:
+            s.kill()
+            raise
+        finally:
+            s.busy = False
 
     async def stop(self) -> None:
         """Close mpv, within a few seconds, whatever state it is in.
@@ -400,6 +671,9 @@ class MpvPlaybackHandle:
         Safe to call twice, and it does not leave mpv behind when cancelled.
         """
         self._stopping = True
+        if self._session is not None:
+            await self._stop_file()
+            return
         try:
             if self._proc.poll() is None:
                 self._send("quit")
@@ -533,20 +807,24 @@ async def _localize_subtitle_bounded(stream: Stream) -> str | None:
         return None
 
 
-def _localize_subtitle(stream: Stream) -> str | None:
+def _localize_subtitle(stream: Stream, *, any_format: bool = False) -> str | None:
     """Download the chosen WebVTT track, repair it, and return a local path.
 
     mpv streamed the provider's file as-is, and a blank line inside one cue made
     it drop every subtitle after that point. Returns None (play with the URL as
     before) for non-VTT tracks or on any failure. Files older than a day are
     pruned here, so an mpv that is still running keeps its copy.
+
+    ``any_format`` also keeps other text formats (ASS, SRT), byte for byte: a
+    local file opens instantly, a remote one stalls mpv while it downloads.
     """
     subs = prioritize_subtitles(stream.subtitles, stream.preferred_subtitle_language)
     if not subs:
         return None
     url = subs[0].url
-    if not url.lower().startswith(("http://", "https://")) \
-            or not url.lower().split("?")[0].endswith(".vtt"):
+    url_path = url.lower().split("?")[0]
+    is_vtt = url_path.endswith(".vtt")
+    if not url.lower().startswith(("http://", "https://")) or not (is_vtt or any_format):
         return None
     headers = {"User-Agent": next((v for k, v in stream.headers.items()
                                    if k.lower() == "user-agent"), _DEFAULT_UA)}
@@ -556,19 +834,50 @@ def _localize_subtitle(stream: Stream) -> str | None:
     try:
         d = _subtitle_dir()
         now = time.time()
-        for old in d.glob("*.vtt"):
+        for old in d.glob("*.*"):
             with contextlib.suppress(OSError):
                 if now - old.stat().st_mtime > _SUBTITLE_KEEP_S:
                     old.unlink()
-        text = _fetch_subtitle(url, headers).decode("utf-8-sig", errors="replace")
+        raw = _fetch_subtitle(url, headers)
+        text = raw.decode("utf-8-sig", errors="replace")
         if not text.lstrip().startswith("WEBVTT"):
-            return None
+            if is_vtt or not any_format or not text.strip():
+                return None
+            ext = os.path.splitext(url_path)[1]
+            if not re.fullmatch(r"\.[a-z0-9]{1,5}", ext):
+                ext = ".srt"
+            path = d / f"{uuid.uuid4().hex}{ext}"
+            path.write_bytes(raw)
+            return str(path)
         path = d / f"{uuid.uuid4().hex}.vtt"
         path.write_text(repair_webvtt(text), encoding="utf-8")
         return str(path)
     except Exception as exc:  # network, disk, decode: fall back to the URL
         log.debug("subtitle prefetch failed (%s); mpv will stream it", type(exc).__name__)
         return None
+
+
+async def _session_subtitle(stream: Stream) -> tuple[str, str, str] | None:
+    """The track a held window adds after the file opens: ``(path or URL,
+    title, language)``, or None when there is none to add."""
+    subs = prioritize_subtitles(stream.subtitles, stream.preferred_subtitle_language)
+    if not subs:
+        return None
+    chosen = subs[0]
+    local = None
+    try:
+        local = await asyncio.wait_for(
+            asyncio.to_thread(_localize_subtitle, stream, any_format=True),
+            _SUBTITLE_FETCH_DEADLINE_S + 1,
+        )
+    except (asyncio.TimeoutError, TimeoutError):
+        log.debug("subtitle prefetch ran past its budget; mpv will stream it")
+    path = local or chosen.url
+    if not _is_fetchable(path):
+        log.warning("skipping subtitle track with unsupported URL %r", path[:80])
+        return None
+    lang = player_language_tags(chosen.lang).split(",")[0]
+    return path, chosen.label or chosen.lang or "Subtitles", lang
 
 
 def check_media_url(url: str) -> str:
@@ -635,12 +944,162 @@ async def _spawn(args: list[str]) -> subprocess.Popen:
         raise PlayerError(f"could not start mpv: {exc}") from exc
 
 
+# `loadfile` with per-file options as its fourth argument (and the replies
+# that name the playlist entry) arrived in mpv 0.38. Older builds keep the
+# one-window-per-episode launch.
+_SESSION_MIN_VERSION = (0, 38)
+
+# The per-episode flags of `_build_args` and the loadfile option each becomes
+# in a held window; the rest of that argument list is global and was set when
+# the window opened. The subtitle is added after the file opens instead.
+_PER_FILE_OPTIONS = {
+    "--force-media-title": "force-media-title",
+    "--user-agent": "user-agent",
+    "--referrer": "referrer",
+    "--start": "start",
+    "--audio-file": "audio-files-append",
+    "--hr-seek": "hr-seek",
+    "--slang": "slang",
+}
+
+# How long "Loading episode …" stays up; the first frame clears it sooner.
+_MESSAGE_MS = 60_000
+
+
+def _parse_version(text) -> tuple[int, int] | None:
+    m = re.search(r"(\d+)\.(\d+)", str(text or ""))
+    return (int(m[1]), int(m[2])) if m else None
+
+
+def _escape_list_item(value: str) -> str:
+    return value.replace("\\", "\\\\").replace(",", "\\,")
+
+
 class MpvPlayer:
     name = "mpv"
 
     def __init__(self, binary: str = "mpv", extra_args: list[str] | None = None) -> None:
         self._binary = binary
         self._extra_args = extra_args or []
+        self._holds = 0
+        self._session: _Session | None = None
+        self._session_ok = True  # False once this mpv proved too old for it
+
+    @contextlib.asynccontextmanager
+    async def hold(self):
+        """Keep one window open for every ``play`` inside the block."""
+        self._holds += 1
+        try:
+            yield
+        finally:
+            self._holds -= 1
+            if self._holds == 0 and self._session is not None:
+                session, self._session = self._session, None
+                try:
+                    await session.close()
+                except BaseException:
+                    session.kill()
+                    raise
+
+    async def show_message(self, text: str) -> None:
+        s = self._session
+        if s is not None and s.alive():
+            s.send(["show-text", text, _MESSAGE_MS])
+
+    def _session_args(self, binary: str, ipc_path: str) -> list[str]:
+        return [
+            binary,
+            f"--input-ipc-server={ipc_path}",
+            "--no-terminal",
+            # Stay open between episodes, with the window up.
+            "--idle=yes",
+            "--force-window=yes",
+            "--keep-open=no",
+            "--ytdl=no",  # see _build_args
+            "--hls-bitrate=max",
+            "--user-agent=" + _DEFAULT_UA,
+            *_BUFFER_ARGS,
+            *self._extra_args,
+        ]
+
+    def _file_options(self, binary: str, stream: Stream, title: str,
+                      start_s: int) -> dict[str, str]:
+        """``_build_args``'s per-episode flags as loadfile options, so the
+        held window plays a stream exactly as a fresh mpv would."""
+        args = self._build_args(binary, stream, title, start_s, "-")
+        # [binary, *own flags, *player.args, "--", url]
+        end = len(args) - 1 - args[::-1].index("--") if "--" in args else len(args)
+        own = args[1:end]
+        extra = self._extra_args
+        if extra and own[-len(extra):] == extra:
+            own = own[:-len(extra)]
+        overridden = {a.split("=", 1)[0] for a in self._extra_args if a.startswith("--")}
+        options: dict[str, str] = {}
+        headers = [a.split("=", 1)[1] for a in self._extra_args
+                   if a.startswith("--http-header-fields-append=")]
+        for arg in own:
+            flag, _, value = arg.partition("=")
+            if flag == "--http-header-fields-append":
+                headers.append(value)
+            elif flag in _PER_FILE_OPTIONS and flag not in overridden:
+                options[_PER_FILE_OPTIONS[flag]] = value
+        if headers:
+            # One list option per file (an -append key would keep only the
+            # last header), so commas inside a value are escaped.
+            options["http-header-fields"] = ",".join(_escape_list_item(h) for h in headers)
+        return options
+
+    async def _held_session(self, binary: str) -> _Session | None:
+        """The window to load into, opened on first use; None when this mpv
+        cannot hold one, or the open one is busy with another handle."""
+        s = self._session
+        if s is not None and s.alive():
+            return None if s.busy else s
+        if s is not None:
+            s.kill()
+            self._session = None
+        path = _ipc_path()
+        proc = await _spawn(self._session_args(binary, path))
+        ipc = _make_ipc(path)
+        try:
+            await ipc.connect(10.0, proc)
+        except BaseException:
+            _kill(proc)
+            ipc.close()
+            raise
+        s = _Session(proc, ipc)
+        try:
+            reply = await s.ask(["get_property", "mpv-version"], 3.0)
+            version = _parse_version((reply or {}).get("data"))
+            if reply is None or (version is not None and version < _SESSION_MIN_VERSION):
+                log.info("mpv %s can't keep one window across episodes; opening one per episode",
+                         (reply or {}).get("data"))
+                self._session_ok = False
+                await s.close()
+                return None
+            for key, action in _SESSION_KEYS:
+                s.send(["keybind", key, f"script-message {_CLIENT} {action}"])
+            for i, prop in enumerate(("time-pos", "duration", "pause"), start=1):
+                s.send(["observe_property", i, prop])
+        except BaseException:
+            s.kill()
+            raise
+        self._session = s
+        return s
+
+    def _load(self, session: _Session, binary: str, stream: Stream, title: str,
+              start_s: int) -> MpvPlaybackHandle:
+        url = check_media_url(stream.url)
+        options = self._file_options(binary, stream, title, start_s)
+        subtitle = (asyncio.ensure_future(_session_subtitle(stream))
+                    if stream.subtitles else None)
+        rid = session.request_id()
+        handle = MpvPlaybackHandle(session.proc, session.ipc, session=session,
+                                   load_id=rid, subtitle=subtitle)
+        session.busy = True
+        session.send({"name": "loadfile", "url": url, "flags": "replace",
+                      "options": options}, rid)
+        return handle
 
     def available(self) -> bool:
         return resolve_binary(self._binary) is not None
@@ -729,6 +1188,11 @@ class MpvPlayer:
         binary = resolve_binary(self._binary)
         if binary is None:
             raise PlayerUnavailable(f"{self._binary} not found on PATH")
+
+        if self._holds and self._session_ok:
+            session = await self._held_session(binary)
+            if session is not None:
+                return self._load(session, binary, stream, title, start_s)
 
         path = _ipc_path()
         check_media_url(stream.url)  # fail before spending time on subtitles

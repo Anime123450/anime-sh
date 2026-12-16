@@ -19,7 +19,8 @@ from typing import Self
 #: attempt_failed  a stream or provider was given up on; the walk continues
 #: started         first frame confirmed for an episode
 #: completed       an episode finished (progress marks changed)
-#: next_episode    auto-next moved on to another episode
+#: next_episode    auto-next (or the player's next/previous keys) moved on to
+#:                 another episode
 #: skip            intro/outro skipped
 #: sync            tracker (AniList) sync result
 #: warning         something degraded that the user should know about

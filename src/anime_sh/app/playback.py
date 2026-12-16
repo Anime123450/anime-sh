@@ -39,6 +39,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import time
 from collections.abc import AsyncGenerator
 from contextvars import ContextVar
@@ -74,6 +75,7 @@ from ..domain.ports import (
     Player,
     PlaylistFetcher,
     Resolver,
+    SessionPlayer,
     Tracker,
 )
 from ..domain.ranking import (
@@ -192,6 +194,23 @@ class PlaybackSettings:
 _ACTIVE: "ContextVar[tuple[object, PlaybackSettings] | None]" = ContextVar(
     "anime_sh_playback_session", default=None
 )
+
+
+@dataclass(slots=True)
+class _RunMemo:
+    """What one run of episodes (``play_and_track`` and the episodes it rolls
+    on to) learns once and reuses: which providers carry the show, and each
+    one's episode list. Without it every episode searched every provider
+    again (about 3 s) before a single source was compared."""
+
+    anime: str
+    audio: Audio
+    tiers: list[list[ProviderRef]] = field(default_factory=list)
+    tiers_done: bool = False
+    episodes: dict[tuple[str, str, Audio], list[Episode]] = field(default_factory=dict)
+
+
+_RUN: "ContextVar[_RunMemo | None]" = ContextVar("anime_sh_playback_run", default=None)
 
 
 @dataclass(slots=True)
@@ -813,13 +832,37 @@ class PlaybackService:
         if refs is not None:
             yield list(refs)
             return
+        memo = _RUN.get()
+        if memo is not None and (memo.anime, memo.audio) != (_anime_key(anime), audio):
+            memo = None
+        if memo is not None:
+            # Tiers an earlier episode of this run already matched.
+            for group in list(memo.tiers):
+                yield list(group)
+            if memo.tiers_done:
+                return
+        skip = len(memo.tiers) if memo is not None else 0
         tiers = getattr(self._providers, "source_tiers", None)
         if tiers is None:
-            yield list(await self._providers.resolve_sources(anime, audio))
+            if skip:
+                return
+            group = list(await self._providers.resolve_sources(anime, audio))
+            if memo is not None:
+                memo.tiers.append(group)
+                memo.tiers_done = True
+            yield group
             return
         async with contextlib.aclosing(tiers(anime, audio)) as groups:
+            index = 0
             async for group in groups:
+                index += 1
+                if index <= skip:
+                    continue  # replayed above
+                if memo is not None:
+                    memo.tiers.append(list(group))
                 yield group
+            if memo is not None:
+                memo.tiers_done = True
 
     async def _walk_ref(
         self, ref: ProviderRef, anime: Anime, episode_number: float, walk: _Walk,
@@ -827,14 +870,19 @@ class PlaybackService:
     ):
         """One provider's share of the walk: list episodes, find this one, ask
         for its hosts, resolve them. Every dead end is an attempt on ``walk``."""
+        remembered = self._remembered(ref)
         try:
             episodes = await self._episodes_for(ref, anime.id)
+            episode = _find_episode(episodes, episode_number)
+            if episode is None and remembered:
+                # Listed earlier in this run; the episode may have aired since.
+                episodes = await self._episodes_for(ref, anime.id, fresh=True)
+                episode = _find_episode(episodes, episode_number)
         except Exception as e:  # the walk goes on; this provider just can't say  # noqa: BLE001
             walk.list_failed.add(ref.provider)
             self._note(walk, ref.provider, None, "episodes_failed", _why(e), quiet=quiet)
             await self._charge(walk, ref.provider)
             return
-        episode = _find_episode(episodes, episode_number)
         if episode is None:
             # A provider that simply doesn't carry the episode is healthy --
             # otherwise every niche title would trip every breaker.
@@ -1176,22 +1224,27 @@ class PlaybackService:
         """Fill intro/outro timestamps from the skip source when the resolved
         stream shipped none, so auto-skip works on every provider. The provider's
         own skip data always wins; a lookup miss leaves the stream untouched."""
+        if stream.skip_times is not None:
+            return stream
+        skips = await self._lookup_skips(anime, episode_number)
+        return replace(stream, skip_times=skips) if skips else stream
+
+    async def _lookup_skips(self, anime: Anime, episode_number: float):
+        """Intro/outro times from the skip source, or None. Best-effort."""
         if (
             self._skip_source is None
-            or stream.skip_times is not None
             or not (self._skip_intro or self._skip_outro)
             or anime.id.mal is None
         ):
-            return stream
+            return None
         length = (anime.duration_min or 24) * 60
         try:
-            skips = await self._skip_source.for_episode(
+            return await self._skip_source.for_episode(
                 anime.id.mal, episode_number, episode_length=length
             )
         except Exception as e:  # best-effort — never disturb playback
             log.debug("skip-times lookup errored: %s", e)
-            return stream
-        return replace(stream, skip_times=skips) if skips else stream
+            return None
 
     async def play(
         self, anime: Anime, episode_number: float, *, audio: Audio = Audio.SUB
@@ -1218,22 +1271,61 @@ class PlaybackService:
         otherwise it fans out across providers.
         """
         number = episode_number
+        run = _RUN.set(_RunMemo(_anime_key(anime), audio))
+        try:
+            await self._play_run(anime, number, audio=audio, source=source)
+        finally:
+            _RUN.reset(run)
+
+    async def _play_run(
+        self, anime: Anime, number: float, *, audio: Audio, source: SourceOption | None,
+    ) -> None:
         with self._session():  # one player and one set of settings throughout
-            while True:
-                finished = await self._play_episode(
-                    anime, number, audio=audio, source=source)
-                if not (self._auto_next and finished and self._has_next(anime, number)):
-                    break
-                number += 1
-                self._emit(f"Next episode: {_ep_label(anime, number)}", "next_episode", number)
+            player = self._player
+            # A player that can keep its window open plays the run like a
+            # playlist: one window from the first episode to the last, instead
+            # of closing and reopening it between episodes.
+            held = player.hold() if isinstance(player, SessionPlayer) \
+                else contextlib.nullcontext()
+            async with held:
+                while True:
+                    step = await self._play_episode(
+                        anime, number, audio=audio, source=source)
+                    if step == "next" or (
+                        step == "eof" and self._auto_next and self._has_next(anime, number)
+                    ):
+                        number += 1
+                    elif step == "prev":
+                        number = _previous(number)
+                    else:
+                        break
+                    lead = "Back to episode" if step == "prev" else "Next episode:"
+                    self._emit(f"{lead} {_ep_label(anime, number)}", "next_episode", number)
+                    await self._show(player, f"Loading episode {_ep_label(anime, number)}…")
+
+    @staticmethod
+    async def _show(player, text: str) -> None:
+        """A line on the player's own screen, where it has one (best-effort)."""
+        if isinstance(player, SessionPlayer):
+            try:
+                await player.show_message(text)
+            except Exception as e:  # noqa: BLE001 -- cosmetic
+                log.debug("player message failed: %s", e)
+
+    def _can_go(self, anime: Anime, number: float, direction: str) -> bool:
+        if direction == "next":
+            return self._has_next(anime, number)
+        return number >= 2
 
     async def _play_episode(
         self, anime: Anime, episode_number: float, *, audio: Audio,
         source: SourceOption | None = None,
-    ) -> bool:
+    ) -> str | None:
         """Play one episode, trying each resolved stream until one actually
-        plays (ani-cli-style "first working stream"). Returns True if it played
-        out naturally to completion — the signal to auto-advance.
+        plays (ani-cli-style "first working stream"). Returns what comes next:
+        ``"eof"`` if it played out naturally to completion (the signal to
+        auto-advance), ``"next"``/``"prev"`` if the user asked the player for
+        another episode, else None.
 
         A stream that resolves but won't play (dead host, obfuscated CDN, a
         player that exits on a load error) is skipped and the next is tried,
@@ -1251,13 +1343,30 @@ class PlaybackService:
 
         refs = [source.ref()] if source else None
         walk = _Walk(episode=episode_number)
+        title = _window_title(anime, episode_number)
+        # The intro/outro lookup (a web request, about a second) runs while the
+        # player starts; tracking picks it up whenever it lands.
+        skips = asyncio.ensure_future(self._lookup_skips(anime, episode_number))
+        try:
+            return await self._play_episode_streams(
+                anime, episode_number, audio=audio, source=source, refs=refs,
+                walk=walk, title=title, resume_s=resume_s, skips=skips,
+            )
+        finally:
+            skips.cancel()
+
+    async def _play_episode_streams(
+        self, anime: Anime, episode_number: float, *, audio: Audio,
+        source: SourceOption | None, refs, walk: _Walk, title: str,
+        resume_s: int, skips: asyncio.Future,
+    ) -> str | None:
         tried = 0
         last_player_error: PlayerError | None = None
         # Outcomes of the streams the player was actually handed, and the first
         # (best-ranked) of them, kept ready for the last-resort retry.
         handed: list[str] = []
         best: tuple[str, str, Stream] | None = None
-        title = _window_title(anime, episode_number)
+        player = self._player
         async with contextlib.aclosing(
             self._candidate_streams(
                 anime, episode_number, audio, refs, allow_local=True, walk=walk
@@ -1269,14 +1378,17 @@ class PlaybackService:
                     f"Episode {_ep_label(anime, episode_number)} — trying {host}…",
                     "status", episode_number,
                 )
+                if tried > 1:
+                    await self._show(player, f"Episode {_ep_label(anime, episode_number)}"
+                                             f" — trying {host}…")
                 play_stream = await self._prepare(
-                    stream, audio, anime, episode_number, walk=walk
+                    stream, audio, anime, episode_number, walk=walk, with_skips=False
                 )
                 label = walk.labels.get(stream.url)
                 if best is None:
                     best = (provider, host, play_stream)
                 try:
-                    handle = await self._player.play(
+                    handle = await player.play(
                         play_stream, title=title, start_s=resume_s
                     )
                 except PlayerUnavailable:
@@ -1293,9 +1405,10 @@ class PlaybackService:
                         on_started=lambda p=provider, h=host, lb=label: self._started(
                             walk, anime, episode_number, p, h, lb
                         ),
+                        skips=skips,
                     )
                     if played:
-                        return _finished_naturally(last_event)
+                        return _next_step(last_event)
                     handed.append("start_timeout")
                     self._note(
                         walk, provider, host, "start_timeout",
@@ -1313,7 +1426,7 @@ class PlaybackService:
                 "status", episode_number,
             )
             try:
-                handle = await self._player.play(play_stream, title=title, start_s=resume_s)
+                handle = await player.play(play_stream, title=title, start_s=resume_s)
             except PlayerUnavailable:
                 raise
             except PlayerError as e:
@@ -1324,9 +1437,10 @@ class PlaybackService:
                     handle, anime, episode_number, provider, play_stream,
                     confirm_timeout_s=_LAST_RESORT_CONFIRM_S,
                     on_started=lambda: self._started(walk, anime, episode_number, provider, host),
+                    skips=skips,
                 )
                 if played:
-                    return _finished_naturally(last_event)
+                    return _next_step(last_event)
                 self._note(
                     walk, provider, host, "start_timeout",
                     f"retried: still no frame in {_LAST_RESORT_CONFIRM_S:g}s",
@@ -1339,7 +1453,7 @@ class PlaybackService:
 
     async def _prepare(
         self, stream: Stream, audio: Audio, anime: Anime, episode_number: float,
-        *, walk: _Walk | None = None,
+        *, walk: _Walk | None = None, with_skips: bool = True,
     ) -> Stream:
         """Everything done to a resolved stream between "found it" and "hand it
         to the player": proxy rewrite, HLS narrowing, intro/outro times, the
@@ -1353,7 +1467,8 @@ class PlaybackService:
             master = None
             play_stream = self._stream_proxy.rewrite(stream) if self._stream_proxy else stream
         play_stream = await self._single_variant(play_stream, audio, master=master)
-        play_stream = await self._augment_skips(play_stream, anime, episode_number)
+        if with_skips:
+            play_stream = await self._augment_skips(play_stream, anime, episode_number)
         return replace(
             play_stream,
             preferred_subtitle_language=self._settings().subtitle_language,
@@ -1362,6 +1477,7 @@ class PlaybackService:
     async def _track(
         self, handle, anime, episode_number, provider, stream, *,
         confirm_timeout_s: float | None = None, on_started=None,
+        skips: asyncio.Future | None = None,
     ):
         """Consume playback events: skip intro/outro, persist progress, and
         record history — but only once playback has actually started. Returns
@@ -1375,7 +1491,10 @@ class PlaybackService:
         retry gives a slow start longer); ``on_started`` is awaited once, the
         moment the first frame is seen -- not when the episode ends, which may
         be half an hour (or never, if the user closes the app) later.
+        ``skips`` is a lookup still in flight; its times apply once it lands,
+        unless the stream brought its own.
         """
+        lookup = skips
         skips = stream.skip_times
         last_saved = 0.0
         last_event = None
@@ -1391,7 +1510,18 @@ class PlaybackService:
                     break
                 except (asyncio.TimeoutError, TimeoutError):
                     break  # never started playing → give up on this stream
+                if not ev.eof and getattr(ev, "reason", None) in ("next", "prev"):
+                    # The user asked the player for another episode.
+                    if self._can_go(anime, episode_number, ev.reason):
+                        last_event = ev
+                        break
+                    await self._show(self._player, "No next episode" if ev.reason == "next"
+                                     else "No previous episode")
+                    continue
                 last_event = ev
+                if skips is None and lookup is not None and lookup.done() \
+                        and not lookup.cancelled() and lookup.exception() is None:
+                    skips = lookup.result()
                 if ev.position_s > 0 and not played:
                     played = True
                     if on_started is not None:
@@ -1518,9 +1648,21 @@ class PlaybackService:
             )
         )
 
-    async def _episodes_for(self, ref, anime_id) -> list[Episode]:
-        """A provider's episodes within its deadline; raises when it can't say."""
-        return await self._providers.episodes_for(ref, anime_id)
+    async def _episodes_for(self, ref, anime_id, *, fresh: bool = False) -> list[Episode]:
+        """A provider's episodes within its deadline; raises when it can't say.
+        Within a run a list is fetched once (``fresh`` fetches it again)."""
+        memo = _RUN.get()
+        key = (ref.provider, ref.anime_key, ref.audio)
+        if memo is not None and not fresh and key in memo.episodes:
+            return memo.episodes[key]
+        episodes = await self._providers.episodes_for(ref, anime_id)
+        if memo is not None:
+            memo.episodes[key] = list(episodes)
+        return episodes
+
+    def _remembered(self, ref) -> bool:
+        memo = _RUN.get()
+        return memo is not None and (ref.provider, ref.anime_key, ref.audio) in memo.episodes
 
     async def _episodes(self, ref, anime_id) -> list[Episode]:
         """Like :meth:`_episodes_for`, but a provider that can't say lists none."""
@@ -1556,6 +1698,20 @@ def _is_complete(ev) -> bool:
 
 def _find_episode(episodes: list[Episode], number: float) -> Episode | None:
     return next((e for e in episodes if e.number == number), None)
+
+
+def _previous(number: float) -> float:
+    """The episode before ``number``: 12 before 13, and 13 before 13.5."""
+    return float(math.ceil(number) - 1)
+
+
+def _next_step(ev) -> str | None:
+    """What a played episode leads to: ``"eof"`` when it played out (auto-next
+    may advance), ``"next"``/``"prev"`` when the user asked for it, else None."""
+    reason = getattr(ev, "reason", None)
+    if ev is not None and reason in ("next", "prev"):
+        return reason
+    return "eof" if _finished_naturally(ev) else None
 
 
 def _finished_naturally(ev) -> bool:

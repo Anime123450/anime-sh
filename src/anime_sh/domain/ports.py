@@ -8,7 +8,7 @@ All boundary methods are async because every real implementation does I/O.
 from __future__ import annotations
 
 from datetime import date
-from typing import AsyncIterator, Protocol, runtime_checkable
+from typing import AsyncContextManager, AsyncIterator, Protocol, runtime_checkable
 
 from .models import (
     AiringEvent,
@@ -139,6 +139,23 @@ class Player(Protocol):
     async def play(
         self, stream: Stream, *, title: str, start_s: int = 0
     ) -> PlaybackHandle: ...
+
+
+@runtime_checkable
+class SessionPlayer(Protocol):
+    """A player that can keep one window open across a run of episodes.
+
+    Inside ``async with player.hold():`` every ``play`` loads into the same
+    window, like a playlist, and the window closes when the block ends.
+    Outside it ``play`` behaves as on any ``Player``. A handle from a held
+    window may report an event with reason ``"next"`` or ``"prev"`` (and
+    ``eof`` False) when the user asks the player itself for another episode;
+    playback goes on until the caller stops the handle.
+    """
+
+    def hold(self) -> AsyncContextManager[None]: ...
+
+    async def show_message(self, text: str) -> None: ...
 
 
 @runtime_checkable
