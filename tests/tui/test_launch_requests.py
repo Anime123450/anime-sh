@@ -32,6 +32,7 @@ from anime_sh.tui import AnimeShApp, TuiServices
 from anime_sh.tui.screens.home import _schedule_is_stale
 
 from .test_app import FakeLibrary, FakeMetadata, FakePlayback, FakeSearch, _noop
+from .workers import wait_for_workers
 
 NOW = datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc)
 
@@ -117,7 +118,7 @@ def _app(library, metadata) -> AnimeShApp:
 
 async def _settle(app, pilot) -> None:
     await pilot.pause()
-    await app.workers.wait_for_complete()
+    await wait_for_workers(app)
     await pilot.pause()
 
 

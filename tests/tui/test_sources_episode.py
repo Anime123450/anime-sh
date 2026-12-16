@@ -15,6 +15,7 @@ from .test_app import (
     _anime,
     _noop,
 )
+from .workers import wait_for_workers
 
 A = SourceOption("hianime", "a", "Frieren", 28, Audio.SUB, 1.0)
 B = SourceOption("anikoto", "b", "Frieren", 12, Audio.SUB, 0.95)
@@ -50,7 +51,7 @@ async def test_picker_marks_which_sources_list_the_episode():
         screen = SourcesScreen(_anime(1, "Frieren"), pick=True, episode=3.0)
         await app.push_screen(screen)
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         rows = {i.source.provider: i for i in screen.query(SourceItem)}
         assert "has it" in _row_text(rows["hianime"])
@@ -67,7 +68,7 @@ async def test_picker_without_an_episode_has_no_extra_column():
         screen = SourcesScreen(_anime(1, "Frieren"), pick=True)
         await app.push_screen(screen)
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         for row in screen.query(SourceItem):
             assert "has it" not in _row_text(row) and "not listed" not in _row_text(row)
@@ -94,7 +95,7 @@ async def test_picker_shows_what_each_source_measured_at():
         screen = SourcesScreen(_anime(1, "Frieren"), pick=True, episode=1.0)
         await app.push_screen(screen)
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         rows = {i.source.provider: i for i in screen.query(SourceItem)}
         assert "1080p · English subs" in _row_text(rows["hianime"])

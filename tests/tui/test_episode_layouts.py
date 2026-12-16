@@ -17,6 +17,7 @@ from anime_sh.layout_names import EPISODE_LAYOUTS
 from anime_sh.tui.widgets import EpisodeItem
 
 from .test_app import _anime, _make_app
+from .workers import wait_for_workers
 
 
 @pytest.fixture
@@ -52,7 +53,7 @@ async def test_the_grid_does_not_stretch_its_cells_across_the_window(layout):
         await pilot.pause()
         await app.push_screen(d)
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
 
         lv = d.query_one("#episodes", ListView)
@@ -94,7 +95,7 @@ async def test_compact_narrows_the_padding_with_the_cell(layout):
         await pilot.pause()
         await app.push_screen(d)
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
 
         lv = d.query_one("#episodes", ListView)
@@ -119,7 +120,7 @@ async def test_the_list_layout_shows_each_episodes_state_in_its_row(layout):
         await pilot.pause()
         await app.push_screen(d)
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         lv = d.query_one("#episodes", ListView)
         assert lv.styles.layout is not None
@@ -168,7 +169,7 @@ async def test_compact_density_gives_the_rows_back_that_chrome_was_taking(
         app, _ = _make_app()
         async with app.run_test(size=(150, 34)) as pilot:
             await pilot.pause()
-            await app.workers.wait_for_complete()
+            await wait_for_workers(app)
             await pilot.pause()
             screen = app.screen
             shelf = screen.query_one("#continue", Shelf).styles.margin
@@ -198,7 +199,7 @@ async def test_the_plate_keeps_its_sideways_padding_when_compact(monkeypatch):
     app, _ = _make_app()
     async with app.run_test(size=(150, 34)) as pilot:
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         pad = app.screen.query_one("#continue", Shelf).styles.padding
         assert pad.left >= 1 and pad.right >= 1, "the plate lost its edges"
@@ -248,7 +249,7 @@ async def test_the_cover_column_is_taken_back_when_there_is_no_cover():
         await pilot.pause()
         await app.push_screen(d)
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
 
         cover = d.query_one("#detail-cover", Container)

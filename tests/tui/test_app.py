@@ -38,6 +38,7 @@ from anime_sh.tui.screens.watch_order import WatchOrderItem, WatchOrderScreen
 from anime_sh.tui.widgets import SourceItem
 from anime_sh.tui.screens.help import HelpScreen
 from anime_sh.tui.screens.mylist import MyListScreen
+from .workers import wait_for_workers
 
 
 def _anime(anilist, title, eps=12):
@@ -127,7 +128,7 @@ async def test_home_populates_trending_and_continue():
     app, _ = _make_app()
     async with app.run_test() as pilot:
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         assert len(app.query_one("#trending", Shelf).cards) == 2
         cont = app.query_one("#continue", Shelf)
@@ -145,12 +146,12 @@ async def test_clearing_search_restores_home_sections():
     app, _ = _make_app()
     async with app.run_test() as pilot:
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         search = app.query_one("#search")
         search.focus()
         await pilot.press(*"frieren")
         await pilot.pause(0.5)
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         assert app.query_one("#results", Shelf).display is True
         # Clear the box.
@@ -186,7 +187,7 @@ async def test_caught_up_show_is_dimmed_with_countdown():
     app = AnimeShApp(services, theme="tokyo-night")
     async with app.run_test() as pilot:
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         cont = app.query_one("#continue", Shelf)
         assert len(cont.cards) == 1
@@ -211,7 +212,7 @@ async def test_favorites_section_shows_when_present_else_hidden():
     app = AnimeShApp(services, theme="tokyo-night")
     async with app.run_test() as pilot:
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         favs = app.query_one("#favorites", Shelf)
         assert len(favs.cards) == 1 and favs.display is True
@@ -225,10 +226,10 @@ async def test_my_list_screen_groups_entries():
     app, _ = _make_app(tracker=FakeTracker(entries))
     async with app.run_test() as pilot:
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.press("l")
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         assert isinstance(app.screen, MyListScreen)
         # Both entries rendered across the grouped lists.
@@ -246,10 +247,10 @@ async def test_my_list_arrows_walk_through_every_group():
     app, _ = _make_app(tracker=FakeTracker(entries))
     async with app.run_test() as pilot:
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.press("l")
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         groups = list(app.screen.query(ListView))
         assert app.focused is groups[0] and groups[0].index == 0
@@ -265,7 +266,7 @@ async def test_my_list_warns_without_tracker():
     app, _ = _make_app(tracker=None)
     async with app.run_test() as pilot:
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.press("l")
         await pilot.pause()
         assert not isinstance(app.screen, MyListScreen)  # stays home; just a toast
@@ -275,7 +276,7 @@ async def test_help_overlay_opens_on_question_mark():
     app, _ = _make_app()
     async with app.run_test() as pilot:
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         # Home focuses a browse list by default, so `?` opens help immediately.
         await pilot.press("question_mark")
         await pilot.pause()
@@ -292,7 +293,7 @@ async def test_search_shows_results_and_hides_home():
         app.query_one("#search").focus()
         await pilot.press(*"frieren")
         await pilot.pause(0.5)  # let the debounce timer + worker run
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         results = app.query_one("#results", Shelf)
         assert results.display is True
@@ -309,7 +310,7 @@ async def test_home_refreshes_continue_watching_on_resume():
     app = AnimeShApp(services, theme="tokyo-night")
     async with app.run_test() as pilot:
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         assert len(app.query_one("#continue", Shelf).cards) == 1
         # Simulate the library changing while a detail screen is open.
@@ -324,7 +325,7 @@ async def test_home_refreshes_continue_watching_on_resume():
         await pilot.pause()
         await app.pop_screen()  # Esc back to Home → should refresh
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         cont = app.query_one("#continue", Shelf)
         assert len(cont.cards) == 2  # re-queried, now shows both
@@ -335,7 +336,7 @@ async def test_selecting_item_opens_detail():
     app, _ = _make_app()
     async with app.run_test() as pilot:
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         # Navigate: select the continue-watching card -> DetailScreen.
         cont = app.query_one("#continue", Shelf)
@@ -361,10 +362,10 @@ async def test_source_picker_keeps_the_provider_selected_by_the_user():
     playback.list_sources = list_sources
     async with app.run_test() as pilot:
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await app.push_screen(SourcesScreen(_anime(42, "Long Series Title")))
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
 
         assert isinstance(app.screen, SourcesScreen)
@@ -372,7 +373,7 @@ async def test_source_picker_keeps_the_provider_selected_by_the_user():
         assert len(rows) == 2 and all(isinstance(row, SourceItem) for row in rows)
         await pilot.press("down", "enter")
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         assert isinstance(app.screen, DetailScreen)
         assert app.screen.source.provider == "anikoto"
@@ -399,13 +400,13 @@ async def test_detail_order_key_lists_relations_and_opens_selected_title():
     current = _anime(2, "Second Season")
     async with app.run_test() as pilot:
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         detail = DetailScreen(current)
         await app.push_screen(detail)
         await pilot.pause()
         await pilot.press("o")
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
 
         assert isinstance(app.screen, WatchOrderScreen)
@@ -421,7 +422,7 @@ async def test_detail_order_key_lists_relations_and_opens_selected_title():
         rows[0].parent.index = 0
         await pilot.press("enter")
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         assert isinstance(app.screen, DetailScreen)
         assert app.screen.anime.title.preferred == "First Season"
@@ -434,7 +435,7 @@ async def test_selecting_episode_triggers_playback():
         detail = DetailScreen(_anime(1, "Frieren", eps=3))
         await app.push_screen(detail)
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         episodes = detail.query_one("#episodes", ListView)
         assert len(episodes) == 3
@@ -442,7 +443,7 @@ async def test_selecting_episode_triggers_playback():
         episodes.index = 1
         await pilot.press("enter")
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         assert playback.played == [(1, 2.0)]
 
@@ -465,7 +466,7 @@ async def test_episode_marks_and_next_up_cursor():
         detail = DetailScreen(_anime(1, "Frieren", eps=3))
         await app.push_screen(detail)
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         episodes = detail.query_one("#episodes", ListView)
         items = list(episodes.children)
@@ -495,7 +496,7 @@ async def test_synced_progress_marks_all_earlier_episodes():
         detail = DetailScreen(_anime(1, "Frieren", eps=12))
         await app.push_screen(detail)
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         items = list(detail.query_one("#episodes", ListView).children)
         assert [it.watched for it in items[:6]] == [True] * 6
@@ -525,7 +526,7 @@ async def test_detail_refreshes_marks_after_playing():
         detail = DetailScreen(_anime(1, "Frieren", eps=3))
         await app.push_screen(detail)
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         episodes = detail.query_one("#episodes", ListView)
         assert [it.watched for it in episodes.children] == [False, False, False]
@@ -533,7 +534,7 @@ async def test_detail_refreshes_marks_after_playing():
         episodes.index = 0
         await pilot.press("enter")
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         assert playback.played == [(1, 1.0)]
         # Episode 1's ✓ appears without re-opening the screen.
@@ -557,7 +558,7 @@ async def test_marks_refresh_live_on_playback_event():
         detail = DetailScreen(_anime(1, "Frieren", eps=3))
         await app.push_screen(detail)
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         items = detail.query_one("#episodes", ListView).children
         assert [it.watched for it in items] == [True, False, False]
@@ -566,7 +567,7 @@ async def test_marks_refresh_live_on_playback_event():
             WatchProgress(AnimeId(anilist=1), 2.0, 1400, 1400, now, completed=True))
         app._on_playback_event(PlaybackEvent("Next episode: 3/3", "next_episode", 3))
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         items = detail.query_one("#episodes", ListView).children
         assert [it.watched for it in items] == [True, True, False]  # ep 2 now ✓, live
@@ -589,7 +590,7 @@ async def test_resume_pin_advances_after_you_finish_it():
         detail = DetailScreen(_anime(1, "Frieren", eps=5), resume_episode=2.0)
         await app.push_screen(detail)
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         episodes = detail.query_one("#episodes", ListView)
         assert episodes.index == 1  # cursor on the pinned resume episode (ep 2)
@@ -598,7 +599,7 @@ async def test_resume_pin_advances_after_you_finish_it():
             WatchProgress(AnimeId(anilist=1), 2.0, 1400, 1400, now, completed=True))
         app._on_playback_event(PlaybackEvent("Next episode: 3/5", "next_episode", 3))
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         # The call to action rolls on to ep 3, but the cursor stays on the
         # episode you chose while playback is running (TUI-02); it moves on
@@ -620,7 +621,7 @@ async def test_episode_list_not_doubled_by_concurrent_renders():
         detail = DetailScreen(_anime(1, "Frieren", eps=3))
         await app.push_screen(detail)
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         nums = [1.0, 2.0, 3.0]
         await _asyncio.gather(*(detail._render_episodes(nums) for _ in range(5)))
@@ -640,7 +641,7 @@ async def test_unlisted_episodes_stay_listed_and_are_tried_anyway():
         detail = DetailScreen(_anime(1, "Frieren", eps=3))
         await app.push_screen(detail)
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         episodes = detail.query_one("#episodes", ListView)
         assert len(episodes) == 3  # not trimmed to the 2 available
@@ -651,7 +652,7 @@ async def test_unlisted_episodes_stay_listed_and_are_tried_anyway():
         episodes.index = 2  # the unavailable one
         await pilot.press("enter")
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         assert playback.played == [(1, 3.0)]  # aired, just unlisted: tried
 
@@ -671,7 +672,7 @@ async def test_home_survives_a_failing_library():
     app.services.library.continue_watching = boom
     async with app.run_test() as pilot:
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         # Still alive, and the sections that don't depend on it still rendered.
         assert app.is_running
@@ -722,7 +723,7 @@ async def test_source_without_the_pinned_episode_does_not_offer_it():
         detail = DetailScreen(show, resume_episode=5.0)
         await app.push_screen(detail)
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
 
         # The source carries only episodes 1-4.
@@ -762,7 +763,7 @@ async def test_the_show_you_just_watched_leads_continue_watching():
     app = AnimeShApp(services, theme="tokyo-night")
     async with app.run_test() as pilot:
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         titles = [c.anime.title.preferred for c in app.query_one("#continue", Shelf).cards]
         assert titles == ["Magic Repo Man", "Chitose", "Ready Show"]
@@ -799,7 +800,7 @@ async def test_caught_up_shows_wait_at_the_back_until_their_next_episode_airs():
     app = AnimeShApp(services, theme="tokyo-night")
     async with app.run_test() as pilot:
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         titles = [c.anime.title.preferred for c in app.query_one("#continue", Shelf).cards]
         assert titles == ["Chitose", "New Ep Show", "Soon Show", "Magic Repo Man"]
@@ -836,7 +837,7 @@ async def test_detail_lists_scheduled_episodes_when_the_total_is_unknown():
         detail = DetailScreen(start)
         await app.push_screen(detail)
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         items = list(detail.query_one("#episodes", ListView).children)
         assert [it.number for it in items] == [float(n) for n in range(1, 13)]
@@ -873,7 +874,7 @@ async def test_an_unreleased_show_lists_nothing_playable():
         detail = DetailScreen(start)
         await app.push_screen(detail)
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         items = list(detail.query_one("#episodes", ListView).children)
         assert len(items) <= 1

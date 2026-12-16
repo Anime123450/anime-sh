@@ -14,6 +14,7 @@ from anime_sh.tui.screens.sources import SourcesScreen
 from anime_sh.tui.screens.detail import DetailScreen
 
 from .test_app import FakeLibrary, FakeMetadata, FakePlayback, FakeSearch, _noop
+from .workers import wait_for_workers
 
 SHOW = Anime(id=AnimeId(anilist=1), title=Title(romaji="Frieren"), episode_count=12)
 
@@ -76,7 +77,7 @@ async def test_dubless_title_offers_explicit_sub_switch_without_changing_global_
         screen = SourcesScreen(SHOW)
         await app.push_screen(screen)
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
 
         assert isinstance(app.screen, SourcesScreen)
@@ -87,14 +88,14 @@ async def test_dubless_title_offers_explicit_sub_switch_without_changing_global_
 
         await pilot.press("enter")
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         assert isinstance(app.screen, DetailScreen)
         assert app.screen.audio is Audio.SUB
         assert app.audio is Audio.DUB
 
         app.screen._play(1.0)
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         assert playback.play_audio[-1] is Audio.SUB
 
 
@@ -109,7 +110,7 @@ async def test_playing_from_the_detail_screen_uses_the_configured_audio():
         await pilot.pause()
         # `_play` is a @work method: it schedules, it does not await.
         screen._play(1.0)
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
     assert playback.play_audio == [Audio.DUB]
 
@@ -123,7 +124,7 @@ async def test_a_sub_viewer_is_unaffected():
         await pilot.pause()
         # `_play` is a @work method: it schedules, it does not await.
         screen._play(1.0)
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
     assert playback.play_audio == [Audio.SUB]
 

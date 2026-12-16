@@ -15,6 +15,7 @@ from anime_sh.tui.screens.providers import ProviderItem, ProvidersScreen
 from anime_sh.tui.screens.settings import SettingsScreen, ToggleRow
 
 from .test_app import FakeLibrary, FakeMetadata, FakePlayback, FakeSearch, _noop
+from .workers import wait_for_workers
 
 
 def _app(config):
@@ -55,7 +56,7 @@ async def _providers(app, pilot):
     await pilot.pause()
     await pilot.press("p")
     await pilot.pause()
-    await app.workers.wait_for_complete()
+    await wait_for_workers(app)
     await pilot.pause()
     return [r for r in app.screen.query(ToggleRow) if r.group == "providers"]
 

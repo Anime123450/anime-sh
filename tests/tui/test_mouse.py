@@ -32,6 +32,7 @@ from anime_sh.domain.models import (
 )
 
 from .test_app import FakePlayback, FakeSearch, ResumeItem, _noop
+from .workers import wait_for_workers
 
 
 def _anime(anilist: int, title: str) -> Anime:
@@ -91,7 +92,7 @@ def _app() -> AnimeShApp:
 
 async def _settle(app, pilot) -> None:
     await pilot.pause()
-    await app.workers.wait_for_complete()
+    await wait_for_workers(app)
     for _ in range(4):
         await pilot.pause()
 

@@ -17,6 +17,7 @@ from .test_app import (
     _anime,
     _noop,
 )
+from .workers import wait_for_workers
 
 
 class Playback(FakePlayback):
@@ -49,7 +50,7 @@ async def _open(app, pilot, eps=4):
 
 async def _settle(app, pilot):
     await pilot.pause()
-    await app.workers.wait_for_complete()
+    await wait_for_workers(app)
     await pilot.pause()
 
 

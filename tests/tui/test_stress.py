@@ -8,6 +8,7 @@ from __future__ import annotations
 from anime_sh.tui.cards import Shelf
 
 from .test_app import _make_app  # reuse the fake-service harness
+from .workers import wait_for_workers
 
 
 async def test_rapid_typing_and_clearing_the_search_box():
@@ -20,7 +21,7 @@ async def test_rapid_typing_and_clearing_the_search_box():
             for _ in range(len("frieren")):
                 await pilot.press("backspace")
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         assert app.is_running
 
@@ -34,7 +35,7 @@ async def test_mashing_navigation_keys():
                         "question_mark", "escape", "/", "escape"):
                 await pilot.press(key)
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         assert app.is_running
 
@@ -44,7 +45,7 @@ async def test_extreme_terminal_sizes():
     app, _ = _make_app()
     async with app.run_test(size=(20, 5)) as pilot:
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         assert app.is_running
         for size in ((10, 3), (300, 100), (40, 10), (200, 60)):
@@ -64,7 +65,7 @@ async def test_rapid_screen_switching_does_not_leave_the_app_wedged():
             await pilot.press("question_mark")  # Help
             await pilot.press("escape")
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         assert app.is_running
         assert app.screen is not None

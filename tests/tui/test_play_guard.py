@@ -15,6 +15,7 @@ from .test_app import (
     _anime,
     _noop,
 )
+from .workers import wait_for_workers
 
 
 class SlowPlayback(FakePlayback):
@@ -46,7 +47,7 @@ async def test_second_enter_while_resolving_does_not_restart():
         await pilot.pause()
         await app.push_screen(detail)
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         episodes = detail.query_one("#episodes")
         episodes.focus()
         episodes.index = 0
@@ -61,7 +62,7 @@ async def test_second_enter_while_resolving_does_not_restart():
             for n in app._notifications
         )
         playback.release.set()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         assert detail._playing is None
         # Once it is over, Enter starts a fresh one.
@@ -70,4 +71,4 @@ async def test_second_enter_while_resolving_does_not_restart():
         await pilot.pause()
         assert playback.started == 2
         playback.release.set()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)

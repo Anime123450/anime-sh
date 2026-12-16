@@ -20,6 +20,7 @@ from anime_sh.tui.screens.settings import (
 from scripts.tui_shots import _export_text
 
 from .test_app import FakeLibrary, FakeMetadata, FakePlayback, FakeSearch, _noop
+from .workers import wait_for_workers
 
 
 @pytest.fixture(autouse=True)
@@ -52,7 +53,7 @@ def _app(settings: SettingsService) -> AnimeShApp:
 
 async def _settle(app, pilot):
     await pilot.pause()
-    await app.workers.wait_for_complete()
+    await wait_for_workers(app)
     await pilot.pause()
 
 

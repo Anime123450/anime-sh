@@ -20,6 +20,7 @@ from .test_app import (
     _anime,
     _noop,
 )
+from .workers import wait_for_workers
 
 ATTEMPTS = (
     PlaybackAttempt("anikoto", "megaplay", "start_timeout"),
@@ -52,14 +53,14 @@ async def _play_first(app, pilot, detail):
     await pilot.pause()
     await app.push_screen(detail)
     await pilot.pause()
-    await app.workers.wait_for_complete()
+    await wait_for_workers(app)
     await pilot.pause()
     episodes = detail.query_one("#episodes")
     episodes.focus()
     episodes.index = 0
     await pilot.press("enter")
     await pilot.pause()
-    await app.workers.wait_for_complete()
+    await wait_for_workers(app)
     await pilot.pause()
 
 

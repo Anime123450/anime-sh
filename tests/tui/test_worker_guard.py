@@ -9,6 +9,7 @@ from anime_sh.tui.guard import guarded
 from anime_sh.tui.screens.detail import DetailScreen
 
 from .test_app import _anime, _make_app
+from .workers import wait_for_workers
 
 
 class _Host:
@@ -66,14 +67,14 @@ async def test_a_failing_worker_does_not_exit_the_app():
         d = DetailScreen(_anime(1, "Frieren", eps=3))
         await app.push_screen(d)
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
 
         async def _bad(*a, **k):
             raise RuntimeError("render exploded [/x]")
 
         d._render_episodes = _bad
         d._relayout_episodes()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
         assert app.is_running
         assert any("render exploded [/x]" in n.message and n.markup is False

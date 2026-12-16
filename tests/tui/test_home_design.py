@@ -27,6 +27,7 @@ from anime_sh.tui import AnimeShApp, TuiServices
 from anime_sh.tui.cards import CARD_COLS, CARD_ROWS, PosterCard, Shelf
 
 from .test_app import FakePlayback, FakeSearch, ResumeItem, _noop
+from .workers import wait_for_workers
 
 
 def _anime(anilist: int, title: str, eps: int = 12) -> Anime:
@@ -90,7 +91,7 @@ async def _settle(app, pilot) -> None:
     """Let the screen finish. Covers arrive from a worker and the hero repaints
     one refresh behind focus, so a single pause reads a screen still moving."""
     await pilot.pause()
-    await app.workers.wait_for_complete()
+    await wait_for_workers(app)
     for _ in range(4):
         await pilot.pause()
 
@@ -345,7 +346,7 @@ async def test_a_shelf_that_could_not_load_says_so_instead_of_going_blank():
     app.services.metadata = _Down()
     async with app.run_test(size=(150, 40)) as pilot:
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.pause()
 
         for sec, lst in (("#sec-trending", "#trending"),
