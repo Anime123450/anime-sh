@@ -31,6 +31,7 @@ import httpx
 
 from ...domain.models import Stream
 from .prefetch import SegmentPrefetcher
+from .ranged import RangedFetcher
 
 log = logging.getLogger(__name__)
 
@@ -42,6 +43,22 @@ AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:150.0) Gecko/20100101 Fire
 # these hostnames rotate (nekostream → kotocdn → …), so the authoritative
 # signal is ``Stream.obfuscated``, set by the resolver that fetched them.
 _OBFUSCATED_HOSTS = ("nekostream", "mewstream", "lostproject", "kotocdn")
+
+# anizone's CDNs give each connection 30-100 KB/s, about the video's own
+# bitrate. mpv fetches one segment at a time on one connection, so its first
+# frame waited on that rate and every dip after it was a stall: 35-41 s of
+# buffering in 60 s at 1080p. Their streams go through the proxy, and the
+# read-ahead fetches their segments as byte ranges on parallel connections
+# (see ranged.py): _RANGE_PIECE bytes a piece, _RANGE_CONNECTIONS at once
+# across every segment in flight, the last _RANGE_RESERVE of them kept for the
+# segment mpv is waiting on. 16 connections measured 776 KB/s, past the
+# ~300 KB/s their 1080p needs. A piece is ~2 s at one connection's rate, so
+# that is the longest mpv's segment can wait for a connection to come free.
+_RANGED_HOSTS = ("vid-cdn.xyz", "xin-cdn.xyz")
+_RANGE_CONNECTIONS = 16
+_RANGE_RESERVE = 6
+_RANGE_PIECE = 128 * 1024
+_RANGE_PIECE_DEADLINE_S = 4.0
 
 _TS_PACKET = 188
 _TS_SYNC = 0x47
@@ -85,6 +102,13 @@ _PLAYLIST_WAIT_S = 30.0
 # AES keys are kept the same way. Only the first few a playlist names are sent
 # for ahead of mpv -- one that rotates keys per segment names hundreds.
 _KEYS_WARMED = 2
+# Connections opened to a ranged host as soon as one of its media playlists is
+# in, before mpv asks for a segment. Each is a TLS handshake (0.3 s at best)
+# that mpv's first piece otherwise waits on: traced, the first segment's first
+# range spent 0.28 of its 0.45 s opening a connection. Kept open by the pool
+# (httpx drops an idle one after 5 s), so not redone sooner than that.
+_CONNS_WARMED = 8
+_CONNS_WARM_EVERY_S = 4.0
 _KEY_MAX_BYTES = 64
 
 
@@ -159,6 +183,19 @@ def _key_uris(text: str, base_url: str) -> list[str]:
     return found
 
 
+def _first_segment(text: str, base_url: str) -> str | None:
+    """The first segment URL of a media playlist; None for a master playlist
+    (its lines name playlists) or one with no http(s) segment."""
+    if "#EXTINF" not in text:
+        return None
+    for line in text.splitlines():
+        s = line.strip()
+        if s and not s.startswith("#"):
+            url = urljoin(base_url, s)
+            return url if url.startswith(("http://", "https://")) else None
+    return None
+
+
 def strip_media_prefix(data: bytes) -> bytes:
     """Strip a decoy prefix (e.g. a fake PNG header) before real MPEG-TS.
 
@@ -213,6 +250,10 @@ def _keepable(text: str) -> bool:
     return "#EXT-X-ENDLIST" in text or "#EXT-X-STREAM-INF" in text
 
 
+def _matches(host: str, names: tuple[str, ...]) -> bool:
+    return any(name in host for name in names)
+
+
 class DeobfuscatingProxy:
     """Rewrites obfuscated-CDN streams to play through a local strip-proxy."""
 
@@ -222,9 +263,11 @@ class DeobfuscatingProxy:
         self._base: str | None = None
         self._client = self._new_client()
         self._prefetch = SegmentPrefetcher(self._fetch_segment)
+        self._ranged = self._new_ranged()
         self._lock = threading.Lock()
         self._playlists: dict[str, _PlaylistSlot] = {}  # upstream url -> fetch
         self._playlists_lock = threading.Lock()
+        self._conns_warmed: dict[str, float] = {}  # host -> when, see _warm_connections
         # The URL to fetch comes from the query string, so without this the
         # proxy is a forwarding proxy on loopback with no door on it: while an
         # episode plays, any other process on the machine could point it at a
@@ -247,6 +290,17 @@ class DeobfuscatingProxy:
         return httpx.Client(
             headers={"User-Agent": AGENT}, follow_redirects=True,
             timeout=httpx.Timeout(25.0, connect=_CONNECT_TIMEOUT_S),
+            # Ranged fetches keep up to _RANGE_CONNECTIONS pieces in flight plus
+            # one first range per segment; kept open, the next piece skips the
+            # TLS handshake (0.4 s at best, 2-20 s for one in four).
+            limits=httpx.Limits(max_keepalive_connections=_RANGE_CONNECTIONS + 16),
+        )
+
+    def _new_ranged(self) -> RangedFetcher:
+        return RangedFetcher(
+            lambda: self._client, connections=_RANGE_CONNECTIONS, reserve=_RANGE_RESERVE,
+            piece=_RANGE_PIECE, piece_deadline_s=_RANGE_PIECE_DEADLINE_S,
+            connect_timeout_s=_CONNECT_TIMEOUT_S,
         )
 
     # -- public API --------------------------------------------------------- #
@@ -254,7 +308,7 @@ class DeobfuscatingProxy:
         """Return a proxied Stream if its host needs de-obfuscation, else the
         stream unchanged."""
         host = urlsplit(stream.url).netloc
-        if not (stream.obfuscated or any(h in host for h in _OBFUSCATED_HOSTS)):
+        if not (stream.obfuscated or _matches(host, _OBFUSCATED_HOSTS + _RANGED_HOSTS)):
             return stream
         self._ensure_started()
         referer = stream.headers.get("Referer") or stream.headers.get("referer") or ""
@@ -322,12 +376,14 @@ class DeobfuscatingProxy:
             self._base = None  # rewrite() after this must not hand out dead URLs
             client = self._client
             prefetch = self._prefetch
+            ranged = self._ranged
         with self._playlists_lock:
             slots = list(self._playlists.values())
             self._playlists.clear()  # they point at this server's URLs
         for slot in slots:
             slot.done.set()  # anyone still waiting fetches for itself
         prefetch.close()  # no more read-ahead; anyone waiting on it is released
+        ranged.close()  # queued pieces are dropped
         if server is not None:
             server.closing = True  # type: ignore[attr-defined]  # quiet in-flight failures
             # shutdown() waits for serve_forever() to notice, so only call it
@@ -352,6 +408,7 @@ class DeobfuscatingProxy:
             if self._client.is_closed:  # restarting after stop()
                 self._client = self._new_client()
                 self._prefetch = SegmentPrefetcher(self._fetch_segment)
+                self._ranged = self._new_ranged()
 
             class Handler(BaseHTTPRequestHandler):
                 # HTTP/1.0 — the default — closes the socket after every
@@ -432,6 +489,15 @@ class DeobfuscatingProxy:
             fetched = self._fetch_playlist(real, headers, pk)
         elif kind == "key":
             fetched = self._fetch_key(real, headers)
+        if (fetched is None and kind not in ("sub", "pl", "key")
+                and _matches(urlsplit(real).netloc, _RANGED_HOSTS)
+                and self._prefetch.touch(real, headers) is not True):
+            # Not in hand yet: relay its pieces in order as they land rather
+            # than wait for all of them. touch() still moves the read-ahead.
+            served = self._relay_ranged(req, real, headers)
+            if served is True:
+                return
+            fetched = served or None
         if fetched is None and kind not in ("sub", "pl", "key"):
             # A segment of a playlist that came through here is fetched ahead
             # of mpv, several at a time, and is already in hand (or on its way)
@@ -512,6 +578,7 @@ class DeobfuscatingProxy:
             if text is None or not _keepable(text):
                 return False
             self._warm_keys(text, url, headers)
+            self._warm_connections(text, url, headers)
             return True
 
         return self._fetch_shared(url, headers, keep)
@@ -527,6 +594,39 @@ class DeobfuscatingProxy:
                 target=self._warm_key, args=(key_url, headers), daemon=True,
                 name="anime-sh-proxy-key",
             ).start()
+
+    def _warm_connections(self, text: str, url: str, headers: dict | None) -> None:
+        """Open _CONNS_WARMED connections to a ranged host's segment server
+        now, in the background, so mpv's first pieces find them open."""
+        seg = _first_segment(text, url)
+        if seg is None:
+            return
+        host = urlsplit(seg).netloc
+        if not _matches(host, _RANGED_HOSTS):
+            return
+        now = time.monotonic()
+        with self._lock:
+            last = self._conns_warmed.get(host)
+            if last is not None and now - last < _CONNS_WARM_EVERY_S:
+                return  # the video and audio playlists name the same host
+            self._conns_warmed[host] = now
+        for _ in range(_CONNS_WARMED):
+            threading.Thread(
+                target=self._open_connection, args=(seg, headers), daemon=True,
+                name="anime-sh-proxy-conn",
+            ).start()
+
+    def _open_connection(self, url: str, headers: dict | None) -> None:
+        """Ask for one byte of *url*: the point is the connection it leaves in
+        the pool. A server that sends the whole file instead is hung up on."""
+        try:
+            with self._client.stream(
+                "GET", url, headers={**(headers or {}), "Range": "bytes=0-0"},
+            ) as resp:
+                if resp.status_code == 206:
+                    resp.read()  # read to the end, or the connection is dropped
+        except Exception as e:  # noqa: BLE001 -- only ever a head start
+            log.debug("opening a connection to %s failed: %s", url[:60], e)
 
     def _warm_key(self, url: str, headers: dict | None) -> None:
         try:
@@ -610,6 +710,8 @@ class DeobfuscatingProxy:
         as well as per read. Raises on a deadline or network error; the
         prefetcher retries."""
         deadline = time.monotonic() + _SEGMENT_DEADLINE_S
+        if _matches(urlsplit(url).netloc, _RANGED_HOSTS):
+            return self._ranged.fetch(url, headers, deadline)
         with self._client.stream(
             "GET", url, headers=headers, timeout=_SEGMENT_TIMEOUT
         ) as resp:
@@ -621,6 +723,52 @@ class DeobfuscatingProxy:
                         f"segment not done after {_SEGMENT_DEADLINE_S:.0f} s"
                     )
             return resp.status_code, b"".join(parts)
+
+    def _relay_ranged(
+        self, req, url: str, headers: dict | None
+    ) -> bool | tuple[int, bytes] | None:
+        """Relay a ranged-host segment to mpv in order as its pieces land.
+
+        True when served here; the upstream ``(status, body)`` when it is not a
+        segment to relay (an error, a playlist); None when it could not be
+        started, for the caller to fetch it another way. Once the 200 is out, a
+        failed piece closes the connection: Content-Length promised it.
+        """
+        deadline = time.monotonic() + _SEGMENT_DEADLINE_S
+        try:
+            seg = self._ranged.open(url, headers, deadline)
+        except Exception as e:  # noqa: BLE001
+            log.debug("ranged relay of %s did not start: %s", url[:60], e)
+            return None
+        with seg:
+            parts = seg.parts()
+            try:
+                head = next(parts, b"")
+            except Exception as e:  # noqa: BLE001 -- nothing sent yet
+                log.debug("ranged relay of %s failed: %s", url[:60], e)
+                return None
+            if not 200 <= seg.status < 300:
+                return seg.status, head
+            offset = _find_ts_offset(head) if head[:8] == _PNG_MAGIC else 0
+            if head.lstrip()[:7] == b"#EXTM3U" or seg.length - offset < 0:
+                try:
+                    return seg.status, head + b"".join(parts)
+                except Exception:  # noqa: BLE001
+                    return None
+            req.send_response(200)
+            req.send_header("Content-Type", "video/mp2t")
+            req.send_header("Content-Length", str(seg.length - offset))
+            req.end_headers()
+            try:
+                req.wfile.write(head[offset:])
+                for part in parts:
+                    req.wfile.write(part)
+            except Exception as e:  # noqa: BLE001 -- mpv left, or a piece failed
+                # The 200 and its length are out: all that is left is to hang
+                # up, and mpv asks for the segment again.
+                log.debug("ranged relay of %s broke: %s", url[:60], e)
+                req.close_connection = True
+            return True
 
     def _stream_segment(
         self, req, url: str, headers: dict | None

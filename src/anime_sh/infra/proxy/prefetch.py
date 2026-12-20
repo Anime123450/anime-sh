@@ -98,19 +98,9 @@ class SegmentPrefetcher:
         -- or has failed every attempt, which comes back as a 502.
         """
         with self._lock:
-            if self._closed or url not in self._where:
+            entry = self._move(url, headers)
+            if entry is None:
                 return None
-            playlist, index = self._where[url]
-            self._evict(playlist, index)
-            entry = self._entry(playlist, index, headers)
-            if entry.attempts == 0 and entry.running == 0:
-                self._start_now(entry)  # queued behind others: mpv is waiting now
-            order = self._order[playlist]
-            for j in range(index + 1, min(index + 1 + self._ahead, len(order))):
-                nxt = self._entry(playlist, j, headers)
-                if nxt.attempts == 0 and not nxt.queued:
-                    nxt.queued = True
-                    self._pool.submit(self._work, nxt, False)
         while not entry.done.wait(self._hedge_after_s):
             with self._lock:
                 if self._closed:
@@ -125,6 +115,14 @@ class SegmentPrefetcher:
                 del self._entries[url]  # handed to mpv; it keeps its own copy
         return entry.result
 
+    def touch(self, url: str, headers: dict | None) -> bool | None:
+        """``get`` without the wait: move the window to this segment and start
+        it, and say whether it is already in (None: not a registered segment).
+        For a caller that fetches the segment itself, sharing the fetch."""
+        with self._lock:
+            entry = self._move(url, headers)
+            return None if entry is None else entry.done.is_set()
+
     def close(self) -> None:
         with self._lock:
             self._closed = True
@@ -137,6 +135,23 @@ class SegmentPrefetcher:
         self._pool.shutdown(wait=False, cancel_futures=True)
 
     # -- internals ---------------------------------------------------------- #
+    def _move(self, url: str, headers: dict | None) -> _Entry | None:
+        """Move the window to *url*'s segment. Caller holds the lock."""
+        if self._closed or url not in self._where:
+            return None
+        playlist, index = self._where[url]
+        self._evict(playlist, index)
+        entry = self._entry(playlist, index, headers)
+        if entry.attempts == 0 and entry.running == 0:
+            self._start_now(entry)  # queued behind others: mpv is waiting now
+        order = self._order[playlist]
+        for j in range(index + 1, min(index + 1 + self._ahead, len(order))):
+            nxt = self._entry(playlist, j, headers)
+            if nxt.attempts == 0 and not nxt.queued:
+                nxt.queued = True
+                self._pool.submit(self._work, nxt, False)
+        return entry
+
     def _entry(self, playlist: str, index: int, headers: dict | None) -> _Entry:
         url = self._order[playlist][index]
         entry = self._entries.get(url)
