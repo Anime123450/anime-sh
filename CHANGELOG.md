@@ -5,6 +5,10 @@ All notable changes to anime-sh. Format loosely follows Keep a Changelog.
 ## [Unreleased]
 
 ### Fixed
+- **The Homebrew instructions work again.** Homebrew now refuses to load
+  formulae from a tap nobody has trusted, so `brew tap` followed by
+  `brew install anime-sh` failed. The README installs by the full name,
+  `brew install anime123450/anime-sh/anime-sh`, which trusts only this formula.
 
 - **The AUR package builds again.** Arch moved to uv_build 0.13, and every
   published sdist pins `uv_build<0.13`, so `makepkg` stopped at "Unmet
