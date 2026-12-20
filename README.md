@@ -144,9 +144,12 @@ mpv comes with it. For downloads, `choco install ffmpeg`.
 ### 🍺 Homebrew — macOS and Linux
 
 ```bash
-brew tap Anime123450/anime-sh
-brew install anime-sh
+brew install anime123450/anime-sh/anime-sh
 ```
+
+Use the full name: Homebrew no longer loads a third-party tap's formulae until
+they are trusted, so `brew tap` followed by a bare `brew install anime-sh` is
+refused. The full name taps the repository and trusts this one formula.
 
 mpv comes with it. For downloads, `brew install ffmpeg`.
 
