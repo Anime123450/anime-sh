@@ -273,3 +273,23 @@ def test_through_the_proxy_a_hung_segment_does_not_hang_playback(origin):
             assert _Origin.seen.count(f"/seg{i}.ts") == 1, "fetched twice"
     finally:
         proxy.stop()
+
+
+def test_touch_moves_the_window_without_waiting(make):
+    """touch() is get() for a caller that fetches the segment itself: it starts
+    the segment and the read-ahead behind it, returns at once, and says whether
+    the segment is already in."""
+    rec = _Recorder(delay=0.3)
+    p = make(rec, workers=4, ahead=3)
+
+    started = time.monotonic()
+    assert p.touch(SEGS[5], None) is False
+    assert time.monotonic() - started < 0.2
+    deadline = time.monotonic() + 3
+    while len(set(rec.calls)) < 4 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert set(rec.calls) == set(SEGS[5:9])
+    time.sleep(0.4)
+    assert p.touch(SEGS[5], None) is True
+    assert p.touch("https://cdn.example/not-registered.ts", None) is None
+    assert rec.calls.count(SEGS[5]) == 1
