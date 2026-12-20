@@ -85,7 +85,14 @@ from ..domain.ranking import (
     quality_height,
     target_height,
 )
-from ..domain.subtitles import SUBS_FULL, SUBS_MACHINE, SUBS_UNLISTED, subtitle_fit
+from ..domain.subtitles import (
+    SUBS_FULL,
+    SUBS_MACHINE,
+    SUBS_UNLISTED,
+    prioritize_subtitles,
+    serves_language,
+    subtitle_fit,
+)
 from .providers import ProviderManager
 
 # Writing progress on every mpv position tick would hammer SQLite; throttle.
@@ -115,6 +122,13 @@ _RESOLVE_CONCURRENCY = 4
 # How long to spend reading an HLS master before giving up on narrowing it and
 # handing the player the master as-is (slow to start, but it plays).
 _MASTER_FETCH_TIMEOUT_S = 6.0
+# Checking that a source's subtitle files in the wanted language are really on
+# their host (flixcloud listed English for Magic Repo Man 12 on 2026-12-20 and
+# every file 404'd, so the "perfect" source played with no subtitles). Runs
+# alongside the master fetch, so it only adds time when the subtitle host is
+# slower than the CDN; a check that runs out of time keeps the track.
+_SUBTITLE_CHECK_TIMEOUT_S = 3.0
+_SUBTITLES_CHECKED = 3
 # Comparing sources. Every provider of a tier is walked at once and each stream
 # it resolves is measured (its master's real heights, its subtitle languages),
 # so the one played is the best of all of them rather than whichever answered
@@ -841,23 +855,50 @@ class PlaybackService:
         the subtitle language. Best-effort: a master that can't be fetched in
         time is judged by its label."""
         target = self._quality
-        subs = list(stream.subtitles)
         heights: list[int] = []
-        if (
-            self._playlists is not None
-            and stream.kind is StreamKind.HLS
-            and not stream.audio_url
-        ):
-            proxied = self._stream_proxy.rewrite(stream) if self._stream_proxy else stream
-            try:
-                async with asyncio.timeout(_MASTER_FETCH_TIMEOUT_S):
-                    text = await self._playlists.text(proxied.url, dict(proxied.headers))
-            except Exception as e:  # judged by its label instead
-                log.debug("measuring %s: master fetch failed: %s", host, e)
-            else:
-                walk.masters[stream.url] = (proxied, text)
-                heights = master_heights(text)
-                subs += subtitle_renditions(text, proxied.url)
+        checking = self._check_subtitles(stream, audio)
+        renditions = []
+        try:
+            if (
+                self._playlists is not None
+                and stream.kind is StreamKind.HLS
+                and not stream.audio_url
+            ):
+                proxied = self._stream_proxy.rewrite(stream) if self._stream_proxy else stream
+                try:
+                    async with asyncio.timeout(_MASTER_FETCH_TIMEOUT_S):
+                        text = await self._playlists.text(proxied.url, dict(proxied.headers))
+                except Exception as e:  # judged by its label instead
+                    log.debug("measuring %s: master fetch failed: %s", host, e)
+                else:
+                    walk.masters[stream.url] = (proxied, text)
+                    heights = master_heights(text)
+                    renditions = subtitle_renditions(text, proxied.url)
+            gone = await checking if checking is not None else frozenset()
+        finally:
+            if checking is not None and not checking.done():
+                checking.cancel()
+        if gone:
+            # Never hand the player a file that isn't there, and don't let a
+            # listed-but-missing track rank this source as subtitled.
+            log.info("measuring %s: %d subtitle file(s) gone from their host", host, len(gone))
+            cached = walk.masters.get(stream.url)
+            if cached is not None:
+                # _prepare plays the proxied copy kept with the master, so drop
+                # the same tracks there (the proxy maps subtitles one to one).
+                proxied, text = cached
+                if len(proxied.subtitles) == len(stream.subtitles):
+                    kept = tuple(
+                        p for s, p in zip(stream.subtitles, proxied.subtitles)
+                        if s.url not in gone
+                    )
+                    walk.masters[stream.url] = (replace(proxied, subtitles=kept), text)
+                else:  # can't tell which is which: fetch the master again
+                    del walk.masters[stream.url]
+            stream = replace(
+                stream, subtitles=tuple(s for s in stream.subtitles if s.url not in gone)
+            )
+        subs = [*stream.subtitles, *renditions]
         if heights:
             height = max(heights, key=lambda h: height_fit(h, target))
         else:
@@ -874,6 +915,41 @@ class PlaybackService:
             height_fit(height, target), sfit, order,
             sticky=self._sticky(anime, provider, host) if anime is not None else 0,
         )
+
+    def _check_subtitles(
+        self, stream: Stream, audio: Audio
+    ) -> "asyncio.Task[frozenset[str]] | None":
+        """Start checking the external subtitle files that would decide this
+        stream's subtitle score (dialogue tracks in the wanted language, best
+        first); the task answers with the URLs whose host says they're gone.
+        None when there is nothing to check or no probe that can."""
+        check = getattr(self._probe, "subtitle_live", None)
+        language = self._settings().subtitle_language
+        if check is None or audio is Audio.DUB or not language:
+            return None
+        wanted = [
+            s for s in prioritize_subtitles(stream.subtitles, language)
+            if serves_language(s, language)
+        ][:_SUBTITLES_CHECKED]
+        if not wanted:
+            return None
+        headers = dict(stream.headers)
+
+        async def one(url: str) -> str | None:
+            try:
+                async with asyncio.timeout(_SUBTITLE_CHECK_TIMEOUT_S):
+                    live = await check(url, headers)
+            except Exception as e:  # unknown is not gone: keep the track
+                log.debug("subtitle check for %s failed: %r", url, e)
+                return None
+            log.debug("subtitle check: %s -> %s", url, "live" if live else "gone")
+            return None if live else url
+
+        async def run() -> frozenset[str]:
+            found = await asyncio.gather(*(one(s.url) for s in wanted))
+            return frozenset(u for u in found if u)
+
+        return asyncio.create_task(run())
 
     async def _ref_tiers(
         self, anime: Anime, audio: Audio, refs

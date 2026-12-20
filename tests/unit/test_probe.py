@@ -120,3 +120,73 @@ def test_dns_failure_is_found_through_the_exception_chain():
         assert _is_dns_failure(e) is True
     assert _is_dns_failure(httpx.ConnectError("Connection refused")) is False
     assert _is_dns_failure(httpx.ReadTimeout("timed out")) is False
+
+
+# -- Subtitle files ------------------------------------------------------------
+# A listed subtitle whose file 404s (flixcloud, 2026-12-20) played an episode
+# with no subtitles. The check is narrower than the stream one: only "not here"
+# drops a track, because dropping one that would have loaded costs the subtitles.
+
+
+async def test_a_missing_subtitle_file_is_gone(server):
+    probe = HttpStreamProbe(timeout=3)
+    try:
+        assert await probe.subtitle_live(f"{server}/gone_eng.ass", {}) is False
+    finally:
+        await probe.aclose()
+
+
+async def test_a_forbidden_or_failing_subtitle_is_left_to_the_player(server):
+    probe = HttpStreamProbe(timeout=3)
+    try:
+        assert await probe.subtitle_live(f"{server}/dead_eng.ass", {}) is True
+        assert await probe.subtitle_live(f"{server}/boom_eng.ass", {}) is True
+        assert await probe.subtitle_live(f"{server}/eng.ass", {}) is True
+    finally:
+        await probe.aclose()
+
+
+async def test_a_subtitle_network_error_keeps_the_track():
+    probe = HttpStreamProbe(timeout=1)
+    try:
+        assert await probe.subtitle_live("http://127.0.0.1:9/eng.ass", {}) is True
+    finally:
+        await probe.aclose()
+
+
+async def test_a_subtitle_on_a_host_with_no_dns_record_is_gone():
+    probe = HttpStreamProbe(timeout=3)
+    try:
+        assert await probe.subtitle_live("https://subs.anime-sh.invalid/e.ass", {}) is False
+    finally:
+        await probe.aclose()
+
+
+async def test_the_subtitle_check_sends_what_the_player_sends():
+    # mpv fetches a subtitle with the stream's User-Agent and Referer only.
+    seen: dict[str, str] = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            seen.update({k.lower(): v for k, v in self.headers.items()})
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    probe = HttpStreamProbe(timeout=3)
+    try:
+        assert await probe.subtitle_live(
+            f"http://127.0.0.1:{srv.server_address[1]}/e.ass",
+            {"Referer": "https://flixcloud.cc/", "Origin": "https://flixcloud.cc",
+             "user-agent": "UA/1"},
+        )
+    finally:
+        await probe.aclose()
+        srv.shutdown()
+    assert (seen.get("user-agent"), seen.get("referer")) == ("UA/1", "https://flixcloud.cc/")
+    assert "origin" not in seen

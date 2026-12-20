@@ -106,6 +106,15 @@ SUBS_UNLISTED = 1   # no soft subtitles at all: possibly hardsubbed, unknown
 SUBS_MISSING = 0    # subtitles, but none of them in the wanted language
 
 
+def serves_language(subtitle: Subtitle, preferred_language: str | None) -> bool:
+    """True when ``subtitle`` is a dialogue track in ``preferred_language``: the
+    tracks :func:`subtitle_fit` counts. Signs-and-songs (forced) tracks don't."""
+    preferred = _language_code(preferred_language or "")
+    if not preferred or is_forced(subtitle):
+        return False
+    return preferred in (_language_code(subtitle.lang), _language_code(subtitle.label or ""))
+
+
 def subtitle_fit(
     subtitles: Sequence[Subtitle], preferred_language: str | None, *, dubbed: bool = False
 ) -> int:
@@ -126,11 +135,7 @@ def subtitle_fit(
         return SUBS_UNLISTED
     best = SUBS_MISSING
     for subtitle in subtitles:
-        if is_forced(subtitle):
-            continue
-        if _language_code(subtitle.lang) != preferred and _language_code(
-            subtitle.label or ""
-        ) != preferred:
+        if not serves_language(subtitle, preferred):
             continue
         text = f"{subtitle.lang} {subtitle.label or ''}"
         best = max(best, SUBS_MACHINE if _MACHINE_RE.search(text) else SUBS_FULL)

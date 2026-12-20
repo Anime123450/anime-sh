@@ -285,6 +285,16 @@ class StreamProxy(Protocol):
     def stop(self) -> None: ...
 
 
+class SubtitleProbe(Protocol):
+    """Whether an external subtitle file is still on its host. Optional, and
+    as conservative as StreamProbe: False only when the host says the file is
+    gone, True on anything ambiguous. A source can list an English track whose
+    file 404s (flixcloud, 2026-12-20); judged by the list alone it wins the
+    comparison and plays with no subtitles."""
+
+    async def subtitle_live(self, url: str, headers: dict[str, str]) -> bool: ...
+
+
 @runtime_checkable
 class StreamProbe(Protocol):
     """Cheap liveness check for a resolved stream, so a dead CDN is dropped

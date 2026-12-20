@@ -92,7 +92,7 @@ def _sub(lang, label=None, forced=False):
     return Subtitle(url=f"https://subs/{lang}.vtt", lang=lang, label=label, forced=forced)
 
 
-def _svc(providers, resolvers, fetcher, player, quality="best"):
+def _svc(providers, resolvers, fetcher, player, quality="best", probe=None):
     svc = PlaybackService(
         providers=ProviderManager(providers),
         resolvers=resolvers,
@@ -100,6 +100,7 @@ def _svc(providers, resolvers, fetcher, player, quality="best"):
         library=FakeLibrary(),
         auto_next=False,
         playlists=fetcher,
+        probe=probe,
     )
     svc.set_session_source(
         lambda: PlaybackSettings(player=player, quality=quality, auto_next=False)
@@ -304,3 +305,154 @@ async def test_measure_source_reports_one_sources_best():
     assert report is not None
     assert (report.provider, report.height, report.subtitles) == ("a", 720, "full")
     assert report.label == "720p · English subs"
+
+
+# -- A listed subtitle file that is not on its host ---------------------------
+# Magic Repo Man 12 on 2026-12-20: flixcloud listed nine tracks with English
+# among them, every file answered 404, and because the comparison judged
+# sources by the list, the "1080p with English" source won and played with no
+# subtitles while two other providers served a working English track.
+
+
+class _SubProbe:
+    """A stream probe that knows which subtitle files are gone."""
+
+    def __init__(self, gone=(), hang=(), fail=()):
+        self.gone, self.hang, self.fail = set(gone), set(hang), set(fail)
+        self.checked: list[str] = []
+
+    async def is_live(self, stream):
+        return True
+
+    async def aclose(self): ...
+
+    async def subtitle_live(self, url, headers):
+        self.checked.append(url)
+        if url in self.hang:
+            await asyncio.sleep(3600)
+        if url in self.fail:
+            raise OSError("subtitle host reset the connection")
+        return url not in self.gone
+
+
+def _sub_on(host, lang, label=None):
+    return Subtitle(url=f"https://subs/{host}/{lang}.ass", lang=lang, label=label)
+
+
+async def test_a_source_whose_english_file_is_gone_loses_to_one_that_serves_it():
+    player = _Player()
+    fetcher = _Fetcher({"ha": _master(1080), "hb": _master(1080)}, delay={"hb": 0.2})
+    gone_en = _sub_on("ha", "en", "English")
+    resolvers = [_SubbedResolver("ra", host="ha", subs=[gone_en, _sub_on("ha", "ar")]),
+                 _SubbedResolver("rb", host="hb", subs=[_sub_on("hb", "en", "English")])]
+    probe = _SubProbe(gone=[gone_en.url])
+    await _svc(_two(), resolvers, fetcher, player, probe=probe).play_and_track(
+        make_anime(), 18.0
+    )
+    assert player.streams[0].url.startswith("https://cdn/hb/")
+    assert [s.lang for s in player.streams[0].subtitles] == ["en"]
+
+
+async def test_a_gone_subtitle_file_is_never_handed_to_the_player():
+    player = _Player()
+    fetcher = _Fetcher({"ha": _master(1080)})
+    gone_en, arabic = _sub_on("ha", "en"), _sub_on("ha", "ar")
+    resolvers = [_SubbedResolver("ra", host="ha", subs=[gone_en, arabic])]
+    await _svc([FakeProvider("a", candidate_hosts=["ha"])], resolvers, fetcher, player,
+               probe=_SubProbe(gone=[gone_en.url])).play_and_track(make_anime(), 18.0)
+    assert player.streams[0].subtitles == (arabic,)
+
+
+async def test_a_gone_file_is_dropped_from_the_proxied_stream_too():
+    # Through the stream proxy the player gets the proxied copy kept with the
+    # master fetched while comparing, so the drop must reach that copy as well.
+    from dataclasses import replace
+
+    class _Proxy:
+        def rewrite(self, stream):
+            return replace(
+                stream, url=stream.url.replace("https://cdn/", "http://proxy/"), headers={},
+                subtitles=tuple(
+                    replace(s, url=s.url.replace("https://subs/", "http://proxy/sub/"))
+                    for s in stream.subtitles
+                ),
+            )
+
+        def warm(self, stream): ...
+
+    player = _Player()
+    fetcher = _Fetcher({"ha": _master(1080)})
+    gone_en, arabic = _sub_on("ha", "en"), _sub_on("ha", "ar")
+    svc = _svc([FakeProvider("a", candidate_hosts=["ha"])],
+               [_SubbedResolver("ra", host="ha", subs=[gone_en, arabic])], fetcher, player,
+               probe=_SubProbe(gone=[gone_en.url]))
+    svc._stream_proxy = _Proxy()
+    await svc.play_and_track(make_anime(), 18.0)
+    assert [s.url for s in player.streams[0].subtitles] == ["http://proxy/sub/ha/ar.ass"]
+    assert fetcher.fetched == ["http://proxy/ha/" + fetcher.fetched[0].split("/ha/")[1]]
+
+
+async def test_a_subtitle_check_that_hangs_keeps_the_track_and_the_start(monkeypatch):
+    # Unknown is not gone: a slow subtitle host must not cost the subtitles,
+    # nor hold the first frame past the check's own deadline.
+    monkeypatch.setattr(playback_mod, "_SUBTITLE_CHECK_TIMEOUT_S", 0.2)
+    player = _Player()
+    slow_en = _sub_on("ha", "en")
+    svc = _svc([FakeProvider("a", candidate_hosts=["ha"])],
+               [_SubbedResolver("ra", host="ha", subs=[slow_en])],
+               _Fetcher({"ha": _master(1080)}), player, probe=_SubProbe(hang=[slow_en.url]))
+    loop = asyncio.get_running_loop()
+    t0 = loop.time()
+    await asyncio.wait_for(svc.play_and_track(make_anime(), 18.0), 10)
+    assert loop.time() - t0 < 2
+    assert player.streams[0].subtitles == (slow_en,)
+
+
+async def test_a_subtitle_check_that_fails_keeps_the_track():
+    player = _Player()
+    flaky_en = _sub_on("ha", "en")
+    await _svc([FakeProvider("a", candidate_hosts=["ha"])],
+               [_SubbedResolver("ra", host="ha", subs=[flaky_en])],
+               _Fetcher({"ha": _master(1080)}), player,
+               probe=_SubProbe(fail=[flaky_en.url])).play_and_track(make_anime(), 18.0)
+    assert player.streams[0].subtitles == (flaky_en,)
+
+
+async def test_only_the_tracks_that_decide_the_score_are_checked():
+    player = _Player()
+    fetcher = _Fetcher({"ha": _master(1080)})
+    subs = [_sub_on("ha", "ar"), _sub_on("ha", "en", "English (Signs & Songs)"),
+            _sub_on("ha", "en", "English"), _sub_on("ha", "fr")]
+    probe = _SubProbe()
+    await _svc([FakeProvider("a", candidate_hosts=["ha"])],
+               [_SubbedResolver("ra", host="ha", subs=subs)], fetcher, player,
+               probe=probe).play_and_track(make_anime(), 18.0)
+    assert probe.checked == ["https://subs/ha/en.ass"]
+    assert len(player.streams[0].subtitles) == 4
+
+
+async def test_dub_does_not_check_subtitles():
+    player = _Player()
+    fetcher = _Fetcher({"ha": _master(1080)})
+    probe = _SubProbe()
+    await _svc([FakeProvider("a", candidate_hosts=["ha"])],
+               [_SubbedResolver("ra", host="ha", subs=[_sub_on("ha", "en")])], fetcher,
+               player, probe=probe).play_and_track(make_anime(), 18.0, audio=Audio.DUB)
+    assert probe.checked == []
+
+
+async def test_a_probe_without_a_subtitle_check_changes_nothing():
+    # Older probes (and the test fakes) only know is_live.
+    class _OldProbe:
+        async def is_live(self, stream):
+            return True
+
+        async def aclose(self): ...
+
+    player = _Player()
+    fetcher = _Fetcher({"ha": _master(1080)})
+    en = _sub_on("ha", "en")
+    await _svc([FakeProvider("a", candidate_hosts=["ha"])],
+               [_SubbedResolver("ra", host="ha", subs=[en])], fetcher, player,
+               probe=_OldProbe()).play_and_track(make_anime(), 18.0)
+    assert player.streams[0].subtitles == (en,)
