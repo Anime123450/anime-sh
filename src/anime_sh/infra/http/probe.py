@@ -39,6 +39,10 @@ log = logging.getLogger(__name__)
 _CLOUDFLARE_ORIGIN_DOWN = frozenset(range(520, 528))
 _DEAD_STATUSES = frozenset({401, 402, 403, 404, 410, 451}) | _CLOUDFLARE_ORIGIN_DOWN
 
+# A subtitle file that is not there. Narrower than _DEAD_STATUSES on purpose:
+# dropping a track that would have loaded costs the subtitles it was checked for.
+_GONE_SUBTITLE_STATUSES = frozenset({404, 410})
+
 AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:150.0) Gecko/20100101 Firefox/150.0"
 
 
@@ -92,6 +96,34 @@ class HttpStreamProbe:
         if status in _DEAD_STATUSES:
             log.debug("probe: %s -> HTTP %s (dead)", stream.url[:60], status)
             return False
+        return True
+
+    async def subtitle_live(self, url: str, headers: dict[str, str]) -> bool:
+        """Whether a subtitle file is still on its host. Sends what the player
+        sends for a subtitle (its User-Agent and Referer, nothing else) and
+        reads only the status. Dead only on "not here" (404/410) or a host
+        with no DNS record: a 403 can be a header the player would have sent
+        differently, so it is left for the player to try."""
+        client = self._ensure_client()
+        sent = {"User-Agent": AGENT}
+        for key, value in headers.items():
+            if key.lower() == "user-agent":
+                sent["User-Agent"] = value
+            elif key.lower() == "referer":
+                sent["Referer"] = value
+        try:
+            async with client.stream("GET", url, headers=sent) as resp:
+                status = resp.status_code
+        except Exception as e:
+            if _is_dns_failure(e):
+                log.debug("subtitle probe: %s -> host does not resolve (dead)", url[:60])
+                return False
+            log.debug("subtitle probe network error for %s: %s", url[:60], e)
+            return True
+        if status in _GONE_SUBTITLE_STATUSES:
+            log.debug("subtitle probe: %s -> HTTP %s (gone)", url[:60], status)
+            return False
+        log.debug("subtitle probe: %s -> HTTP %s", url[:60], status)
         return True
 
     def _ensure_client(self) -> httpx.AsyncClient:
