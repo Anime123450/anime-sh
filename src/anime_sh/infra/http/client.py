@@ -52,7 +52,11 @@ class RateLimited(HttpError):
 
 
 class CloudflareChallenge(HttpError):
-    """The origin returned a Cloudflare JS interstitial. Not solvable here."""
+    """Cloudflare answered instead of the origin. Not solvable here.
+
+    Either its JS interstitial or its "you have been blocked" page, which is
+    what an address it distrusts gets. Neither says anything about the site.
+    """
 
 
 def _retry_after(headers: Mapping[str, str] | Any) -> float | None:
@@ -78,7 +82,11 @@ def _looks_like_challenge(status: int, text: str) -> bool:
     if status not in (403, 429, 503):
         return False
     head = text[:600].lower()
-    return "just a moment" in head or "challenges.cloudflare.com" in head
+    return (
+        "just a moment" in head
+        or "challenges.cloudflare.com" in head
+        or "attention required! | cloudflare" in head
+    )
 
 
 class HttpClient:
@@ -173,7 +181,7 @@ class HttpClient:
                     await asyncio.sleep(0.4 * (attempt + 1))
                     continue
                 if _looks_like_challenge(status, text):
-                    raise CloudflareChallenge(f"{url} is behind a Cloudflare challenge")
+                    raise CloudflareChallenge(f"{url} is behind a Cloudflare challenge or block")
                 if status == 429:
                     # Rate limited. This used to fall into the generic 4xx raise
                     # and fail outright — which a large `sync push` walks straight
