@@ -21,7 +21,6 @@ from anime_sh.app.franchise import EntryStatus, EpisodeInfo, Franchise, Franchis
 from anime_sh.domain.models import Anime, AnimeId, Format
 from anime_sh.tui import AnimeShApp, TuiServices
 from anime_sh.tui.franchise_panel import FranchiseItem, FranchisePanel
-from anime_sh.tui.screens.confirm import ConfirmScreen
 from anime_sh.tui.screens.detail import DetailScreen
 from anime_sh.tui.widgets import EpisodeItem
 
@@ -212,7 +211,7 @@ async def test_enter_on_franchise_row_pushes_detail():
         assert app.screen.anime.id == s2.id
 
 
-async def test_w_on_franchise_row_confirms_and_marks_watched():
+async def test_w_on_franchise_row_marks_it_watched():
     s1 = _anime(1, "Re:ZERO S1", eps=25)
     s2 = _anime(2, "Re:ZERO S2", eps=13)
     f = Franchise(
@@ -234,12 +233,6 @@ async def test_w_on_franchise_row_confirms_and_marks_watched():
         fp_lv.index = 1  # highlight S2
         await pilot.press("w")
         await pilot.pause()
-
-        # ConfirmScreen should be pushed
-        assert isinstance(app.screen, ConfirmScreen)
-        # Confirm
-        await pilot.press("enter")
-        await pilot.pause()
         await wait_for_workers(app)
         await pilot.pause()
 
@@ -248,7 +241,7 @@ async def test_w_on_franchise_row_confirms_and_marks_watched():
         assert svc.marked_entries[0].id == s2.id
 
 
-async def test_w_on_episode_row_confirms_and_marks_up_to_number():
+async def test_w_on_episode_row_marks_up_to_that_number():
     s1 = _anime(1, "Re:ZERO S1", eps=25)
     lib = FakeLibrary()
     app = _make_franchise_app(library=lib)
@@ -260,10 +253,6 @@ async def test_w_on_episode_row_confirms_and_marks_up_to_number():
         ep_lv.focus()
         ep_lv.index = 4  # episode 5
         await pilot.press("w")
-        await pilot.pause()
-
-        assert isinstance(app.screen, ConfirmScreen)
-        await pilot.press("enter")
         await pilot.pause()
         await wait_for_workers(app)
         await pilot.pause()

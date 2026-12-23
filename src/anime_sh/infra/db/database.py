@@ -15,6 +15,7 @@ import os
 import shutil
 import sqlite3
 import time
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 import aiosqlite
@@ -320,6 +321,7 @@ class Database:
         self._migrations_dir = _MIGRATIONS_ROOT / migrations_dir
         self._conn: aiosqlite.Connection | None = None
         self._lock = asyncio.Lock()
+        self._writing = asyncio.Lock()
 
     async def connect(self) -> aiosqlite.Connection:
         if self._conn is not None:
@@ -387,6 +389,23 @@ class Database:
             raise
         self._conn = conn
         return conn
+
+    @contextlib.asynccontextmanager
+    async def transaction(self) -> AsyncIterator[aiosqlite.Connection]:
+        """The connection, for a change that is saved completely or not at all.
+
+        One at a time. The whole app shares this connection, so without the lock
+        another task's commit (progress is saved every few seconds of playback)
+        would save whatever half of this change had been written by then.
+        """
+        async with self._writing:
+            conn = await self.connect()
+            try:
+                yield conn
+            except BaseException:
+                await conn.rollback()
+                raise
+            await conn.commit()
 
     async def close(self) -> None:
         if self._conn is not None:

@@ -17,6 +17,8 @@ import pytest
 from anime_sh.app.playback import PlaybackService
 from anime_sh.domain.models import Anime, AnimeId, Audio, Format, Title
 
+from .fakes import NothingWatched
+
 
 def _anime() -> Anime:
     return Anime(id=AnimeId(anilist=1), title=Title(romaji="BOCCHI THE ROCK!"),
@@ -235,6 +237,7 @@ class _Container:
     def __init__(self, search, library):
         self.search = search
         self.library = library
+        self.library_service = NothingWatched()
 
 
 async def test_a_show_you_have_can_be_named_without_anilist():
@@ -251,7 +254,7 @@ async def test_a_show_you_have_can_be_named_without_anilist():
                             "bocchi")
 
     assert found is not None
-    assert found.title.preferred == "BOCCHI THE ROCK!"
+    assert found.anime.title.preferred == "BOCCHI THE ROCK!"
 
 
 async def test_an_unreachable_anilist_still_errors_for_a_show_you_do_not_have():

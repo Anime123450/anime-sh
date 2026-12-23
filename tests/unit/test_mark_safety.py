@@ -15,7 +15,7 @@ from anime_sh.cli import main as cli_main
 from anime_sh.cli.main import app
 from anime_sh.domain.models import AnimeId, WatchProgress
 
-from .fakes import make_anime
+from .fakes import NothingWatched, make_anime
 
 runner = CliRunner()
 
@@ -25,11 +25,11 @@ class _Search:
         return make_anime()
 
 
-class _Library:
+class _Library(NothingWatched):
     def __init__(self):
         self.marked: list[tuple[float, bool]] = []
 
-    async def mark_watched(self, anime, up_to, *, single=False):
+    async def mark_watched(self, anime, up_to, *, single=False, tracker_progress=None):
         self.marked.append((up_to, single))
         return [up_to] if single else [float(n) for n in range(1, int(up_to) + 1)]
 
@@ -53,8 +53,13 @@ class _Tracker:
                               duration_s=0, updated_at=datetime.now(timezone.utc),
                               completed=True)]
 
-    async def push(self, progress, *, total=None):
+    async def push(self, progress, *, total=None, lower=False):
+        """Refuses to go backwards unless told to, as the real one does. A fake
+        that accepted anything is how `--force` came to do nothing."""
+        if self.progress is not None and progress.episode < self.progress and not lower:
+            return False
         self.pushed.append(int(progress.episode))
+        return True
 
 
 class _Container:

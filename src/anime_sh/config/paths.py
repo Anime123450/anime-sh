@@ -79,3 +79,8 @@ def anilist_token_path() -> Path:
     this file is the store; it is created 0600 and holds only the token, never
     the user's password."""
     return config_dir() / "anilist_token.json"
+
+
+def log_path() -> Path:
+    """What went wrong behind the scenes: providers failing, hosts refusing."""
+    return cache_dir() / "anime-sh.log"

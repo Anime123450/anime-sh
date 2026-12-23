@@ -259,7 +259,7 @@ async def test_unmark_clears_only_that_show(library):
     svc = LibraryService(library)
     await svc.mark_watched(_anime(1, "A"), 3.0)
     await svc.mark_watched(_anime(2, "B"), 2.0)
-    removed = await svc.unmark(AnimeId(anilist=1))
+    removed = await svc.unmark(_anime(1))
     assert removed == 3
     assert await library.all_progress(AnimeId(anilist=1)) == []
     assert len(await library.all_progress(AnimeId(anilist=2))) == 2  # untouched
@@ -367,11 +367,11 @@ async def test_continue_watching_placeholder_when_uncached(library):
 
 async def test_favorites_add_list_remove(library):
     svc = LibraryService(library)
-    await svc.add_favorite(_anime())
+    await svc.set_favorite(_anime(), True)
     assert await library.is_favorite(AnimeId(anilist=154587)) is True
     favs = await svc.favorites()
     assert len(favs) == 1 and favs[0].anime.title.preferred == "Frieren"
-    await svc.remove_favorite(AnimeId(anilist=154587))
+    await svc.set_favorite(_anime(), False)
     assert await svc.favorites() == []
 
 

@@ -8,6 +8,7 @@ the show's metadata so the favorites list renders offline; the identity spine
 from __future__ import annotations
 
 from collections import Counter
+from datetime import datetime, timezone
 
 from ..domain.errors import AnimeShError
 from ..domain.models import (
@@ -19,7 +20,45 @@ from ..domain.models import (
     WatchProgress,
     WatchStats,
 )
-from ..domain.ports import Library
+from ..domain.ports import Library, Tracker
+
+
+_FILE_FORMAT = "anime-sh library"
+_FILE_VERSION = 1
+
+#: The tables in a library file, and the column that dates each row.
+_TABLES = {"anime": None, "progress": "updated_at",
+           "favorites": "added_at", "history": "watched_at"}
+
+
+def _checked(data: object) -> dict[str, list[dict]]:
+    """The tables of a library file, or an error naming what is wrong with it.
+
+    Checked in full before anything is written. A date that does not parse would
+    otherwise go in without complaint and then break every later look at it.
+    """
+    if not isinstance(data, dict) or data.get("format") != _FILE_FORMAT:
+        raise AnimeShError("that is not a library exported by anime-sh")
+    if data.get("version") != _FILE_VERSION:
+        raise AnimeShError("that library was exported by a newer anime-sh; upgrade first")
+    tables: dict[str, list[dict]] = {}
+    for table, dated in _TABLES.items():
+        tables[table] = []
+        for number, row in enumerate(data.get(table) or [], 1):
+            try:
+                int(row["anilist_id"])
+                if table in ("progress", "history"):
+                    float(row["episode"])
+                if dated and datetime.fromisoformat(row[dated]).tzinfo is None:
+                    raise ValueError(f"{dated} has no time zone")
+                if any(isinstance(v, (dict, list)) for v in row.values()):
+                    raise ValueError("nested value")
+            except (KeyError, TypeError, ValueError, AttributeError) as e:
+                raise AnimeShError(
+                    f"row {number} of {table!r} is damaged ({e}); nothing was imported"
+                ) from e
+            tables[table].append(row)
+    return tables
 
 
 class LibraryService:
@@ -34,9 +73,49 @@ class LibraryService:
         screen's watched/in-progress marks."""
         return await self._library.all_progress(anime_id)
 
-    async def unmark(self, anime_id: AnimeId) -> int:
+    async def unmark(self, anime: Anime) -> int:
         """Clear all local watch progress for a show. Returns rows removed."""
-        return await self._library.delete_progress(anime_id)
+        if not await self._library.all_progress(anime.id):
+            return 0
+        return await self._library.edit(
+            anime.id, f"clear progress in {anime.title.preferred}", clear=True
+        )
+
+    async def undo(self, tracker: Tracker | None = None) -> tuple[str, str] | None:
+        """Take back the latest mark, unmark or favorite, on the tracker too if
+        that is where it went. Returns what was undone and a remark about the
+        tracker ("" when there is nothing to say), or None if there was nothing."""
+        undone = await self._library.undo()
+        if undone is None:
+            return None
+        if tracker is None or undone.tracker_progress is None:
+            return undone.label, ""
+        name = "AniList" if tracker.name == "anilist" else tracker.name
+        if undone.tracker_progress == 0:
+            return undone.label, (f"{name} did not have this show before and does now; "
+                                  "remove it there if you don't want it.")
+        anime = await self._library.get_anime(undone.anime_id)
+        try:
+            await tracker.push(
+                WatchProgress(undone.anime_id, float(undone.tracker_progress), 1, 1,
+                              datetime.now(timezone.utc), completed=True),
+                total=anime.episode_count if anime else None, lower=True,
+            )
+        except Exception as e:
+            return undone.label, f"{name} could not be reached and still has it ({e})."
+        return undone.label, f"{name} is back at episode {undone.tracker_progress}."
+
+    async def export(self) -> dict:
+        """The whole library as plain data, for a file."""
+        return {
+            "format": _FILE_FORMAT, "version": _FILE_VERSION,
+            "exported_at": datetime.now(timezone.utc).isoformat(),
+            **await self._library.dump(),
+        }
+
+    async def import_(self, data: object) -> dict[str, int]:
+        """Add an exported library to this one. Returns what was new, by table."""
+        return await self._library.merge(_checked(data))
 
     #: Ceiling for a catch-up on a show whose episode count we do not know —
     #: an ongoing or unannounced season. The longest thing anyone will plausibly
@@ -105,7 +184,8 @@ class LibraryService:
             )
 
     async def mark_watched(
-        self, anime: Anime, up_to: float, *, single: bool = False
+        self, anime: Anime, up_to: float, *, single: bool = False,
+        tracker_progress: int | None = None,
     ) -> list[float]:
         """Mark episodes complete without playing. By default every episode
         1..``up_to`` (catch-up); ``single`` marks only ``up_to``. Caches the
@@ -115,16 +195,22 @@ class LibraryService:
         gets them, and so the number the caller goes on to report is one that
         was actually written.
         """
-        from datetime import datetime, timezone
-
         self._check_mark_bounds(anime, up_to, single=single)
         numbers = [up_to] if single else [float(n) for n in range(1, int(up_to) + 1)]
         now = datetime.now(timezone.utc)
         await self._library.save_anime(anime)
-        for n in numbers:
-            await self._library.save_progress(
-                WatchProgress(anime_id=anime.id, episode=n, position_s=1,
-                              duration_s=1, updated_at=now, completed=True)
+        # An episode you really watched keeps the day you watched it.
+        done = {p.episode for p in await self._library.all_progress(anime.id) if p.completed}
+        rows = [
+            WatchProgress(anime_id=anime.id, episode=n, position_s=1,
+                          duration_s=1, updated_at=now, completed=True)
+            for n in numbers if n not in done
+        ]
+        if rows or tracker_progress is not None:
+            which = f"{up_to:g}" if len(numbers) == 1 else f"1–{numbers[-1]:g}"
+            await self._library.edit(
+                anime.id, f"mark {anime.title.preferred} {which}", save=rows,
+                tracker_progress=tracker_progress,
             )
         return numbers
 
@@ -179,12 +265,14 @@ class LibraryService:
     async def favorites(self) -> list[FavoriteItem]:
         return await self._library.list_favorites()
 
-    async def add_favorite(self, anime: Anime, *, note: str | None = None) -> None:
+    async def set_favorite(self, anime: Anime, favorite: bool) -> None:
+        if favorite == await self._library.is_favorite(anime.id):
+            return
         await self._library.save_anime(anime)
-        await self._library.add_favorite(anime.id, note=note)
-
-    async def remove_favorite(self, anime_id: AnimeId) -> None:
-        await self._library.remove_favorite(anime_id)
+        verb = "favorite" if favorite else "unfavorite"
+        await self._library.edit(
+            anime.id, f"{verb} {anime.title.preferred}", favorite=favorite
+        )
 
     async def is_favorite(self, anime_id: AnimeId) -> bool:
         return await self._library.is_favorite(anime_id)

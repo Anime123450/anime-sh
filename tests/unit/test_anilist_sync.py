@@ -627,3 +627,21 @@ async def test_nothing_rejected_means_nothing_to_alarm_about():
     result = await SyncService(lib, _FakeTracker()).push()
     assert (result.pushed, result.failed) == (1, 0)
     assert result.skipped == 3
+
+
+async def test_mark_force_really_lowers_the_number_on_anilist():
+    """`anime mark --force` said "synced to AniList" while this method quietly
+    refused, because nothing told it the user had asked. The command's own test
+    used a stand-in tracker that accepted any number, so it passed."""
+    http = _FakeHttp(_statuses((196187, "COMPLETED", 12))
+                     + [{"data": {"SaveMediaListEntry": {"id": 1}}}])
+    tracker = AniListTracker("tok", http=http)
+    five = WatchProgress(AnimeId(anilist=196187), 5.0, 1, 1, datetime.now(timezone.utc), True)
+    assert await tracker.push(five, total=12, lower=True) is True
+    assert _saved(http) == {"mediaId": 196187, "progress": 5, "status": "CURRENT"}
+
+
+async def test_a_refused_push_says_nothing_was_written():
+    http = _FakeHttp(_statuses((196187, "COMPLETED", 12)))
+    five = WatchProgress(AnimeId(anilist=196187), 5.0, 1, 1, datetime.now(timezone.utc), True)
+    assert await AniListTracker("tok", http=http).push(five, total=12) is False

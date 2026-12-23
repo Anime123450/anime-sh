@@ -12,6 +12,7 @@ import json
 import os
 import random as rng
 import sys
+from collections.abc import Sequence
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,6 +22,7 @@ import typer
 from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
+from typer.core import TyperGroup
 
 # Only what building the Typer app actually needs is imported eagerly. Typer
 # resolves parameter annotations when it decorates a command, so the domain
@@ -28,6 +30,9 @@ from rich.table import Table
 # `domain` depends on nothing.
 from ..domain.errors import AnimeShError, NoStreamsFound
 from ..domain.models import Audio, Season, WatchProgress
+from ..domain.next_up import NextUp, State, air_date, next_up
+from ..domain.request import parse_request, split_range
+from ..domain.timing import clock, countdown
 
 # Everything heavier is deferred. `anime --help`, `anime version` and shell
 # tab-completion used to pay for the whole application to be constructed before
@@ -76,9 +81,31 @@ def build_container(*args, **kwargs):
 
     return _build_container(*args, **kwargs)
 
+class _Commands(TyperGroup):
+    """The root command, which takes a show's name as readily as a command's."""
+
+    def shell_complete(self, ctx, incomplete: str):
+        typed = [*getattr(ctx, "_protected_args", ()), *ctx.args]
+        items = [] if typed else super().shell_complete(ctx, incomplete)
+        if incomplete.startswith("-"):
+            return items
+        from typer._click.shell_completion import CompletionItem
+
+        return items + [CompletionItem(w) for w in _next_words(typed, incomplete)]
+
+
 app = typer.Typer(
     name="anime",
-    help="anime-sh — the terminal-native anime client.",
+    cls=_Commands,
+    # Shown by `anime --help`. The first thing in it is that you rarely need it.
+    help="""Watch anime from the terminal.
+
+    \b
+    anime                    open the app
+    anime frieren            carry on with Frieren, from where you left off
+    anime one piece 1100     play one episode; also e1100, or s2e5
+    anime continue           see what you could watch next
+    """,
     no_args_is_help=False,
     add_completion=True,  # `anime --install-completion` for tab-completion
     # An unexpected crash prints a traceback, and with locals shown that dump
@@ -126,6 +153,29 @@ def _print_failure(e: BaseException) -> None:
         if e.reason == "no_dub":
             err.print("[dim]No dub found anywhere; drop --dub to watch the sub.[/]")
 
+def _next_words(typed: Sequence[str], incomplete: str) -> list[str]:
+    """What could come after ``typed`` in the name of a show you know, for Tab.
+
+    One word at a time and in plain lower case, so that nothing offered needs
+    quoting in any shell. Those words still find the show they came from.
+    """
+    from ..app.search import _norm
+    from ..config.paths import user_db_path
+    from ..infra.db.titles import known_titles
+
+    so_far, start = _norm(" ".join(typed)).split(), _norm(incomplete)
+    names = (_norm(title).split() for title in known_titles(user_db_path()))
+    return sorted({
+        name[len(so_far)] for name in names
+        if name[: len(so_far)] == so_far and len(name) > len(so_far)
+        and name[len(so_far)].startswith(start)
+    })
+
+
+def _complete_title(ctx: typer.Context, incomplete: str) -> list[str]:
+    return _next_words(ctx.params.get("title") or (), incomplete)
+
+
 def _known_commands() -> set[str]:
     """Every registered command/group name, read straight from the Typer app so
     the `anime <query>` sugar can never drift out of sync with the real CLI."""
@@ -150,8 +200,6 @@ _NOT_A_COMMAND = {
     "plugins": "anime providers ls",
     "server": "anime providers ls",
     "servers": "anime providers ls",
-    "watch": 'anime play "Frieren"',
-    "help": "anime --help",
     "update": "uv tool upgrade anime-sh",
     "upgrade": "uv tool upgrade anime-sh",
     "install": "uv tool install 'anime-sh[tui]'",
@@ -202,7 +250,19 @@ def _subcommand_names() -> dict[str, str]:
     return out
 
 
-def _command_suggestion(word: str, known: set[str]) -> str | None:
+def _takes_arguments(target: str) -> bool:
+    """Whether ``anime favorite add`` and the like want something after them."""
+    import typer.main
+
+    command = typer.main.get_command(app)
+    for part in target.split()[1:]:
+        command = getattr(command, "commands", {}).get(part)
+    return any(p.param_type_name == "argument" for p in getattr(command, "params", ()))
+
+
+def _command_suggestion(
+    word: str, known: set[str], rest: Sequence[str] = ()
+) -> str | None:
     """A message to print instead of searching for ``word``, or None to search.
 
     `anime <query>` sugar means anything unrecognised is treated as a title, so
@@ -229,11 +289,18 @@ def _command_suggestion(word: str, known: set[str]) -> str | None:
         target = f"anime {close[0]}" if close else None
     if target is None:
         return None
+    words = " ".join([word, *rest])
+    if any(not r.startswith("-") for r in rest):
+        # Several words are usually a title: "stars align" is a show, not a typo
+        # for `stats`. Only a command that takes words could have been meant.
+        if not _takes_arguments(target):
+            return None
+        target = " ".join([target, *rest])
     return (
-        f"[red]Error:[/] [b]{word}[/] is not an anime-sh command.\n"
-        f"Did you mean [cyan]{target}[/]?\n"
+        f"[red]Error:[/] [b]{escape(word)}[/] is not an anime-sh command.\n"
+        f"Did you mean [cyan]{escape(target)}[/]?\n"
         f"[dim]If you really did mean the show, use "
-        f"[/][cyan]anime play \"{word}\"[/][dim] — and "
+        f"[/][cyan]anime play {escape(words)}[/][dim] — and "
         f"[/][cyan]anime --help[/][dim] lists every command.[/]"
     )
 
@@ -658,7 +725,10 @@ async def _cache_op(*, clear: bool) -> None:
 # --------------------------------------------------------------------------- #
 @app.command()
 def search(
-    query: str = typer.Argument(None, help="Title to search for (optional with filters)."),
+    title: list[str] = typer.Argument(
+        None, help="Title to search for (optional with filters).",
+        metavar="TITLE...", autocompletion=_complete_title,
+    ),
     genre: list[str] = typer.Option(None, "--genre", "-g", help="Filter by genre (repeatable)."),
     year: int = typer.Option(None, "--year", help="Filter by release year."),
     fmt: str = typer.Option(None, "--format", help="TV|MOVIE|OVA|ONA|SPECIAL."),
@@ -672,7 +742,7 @@ def search(
     With filters and no title it browses, e.g.
     `anime search --genre action --year 2024 --sort score`.
     """
-    _run(_search(query, genre, year, fmt, status, sort, limit, as_json))
+    _run(_search(" ".join(title or ()), genre, year, fmt, status, sort, limit, as_json))
 
 
 @app.command()
@@ -713,8 +783,13 @@ def random(
 
 @app.command()
 def play(
-    query: str = typer.Argument(..., help="Title to play."),
-    episode: float = typer.Option(1.0, "-e", "--episode", help="Episode number."),
+    title: list[str] = typer.Argument(
+        ..., help="Title, and the episode if you like. No quotes needed.",
+        metavar="TITLE...", autocompletion=_complete_title,
+    ),
+    episode: float = typer.Option(
+        None, "-e", "--episode", help="Episode number. Default: where you left off."
+    ),
     dub: bool = typer.Option(False, "--dub", help="Prefer dubbed audio."),
     quality: str = typer.Option(None, "-q", "--quality", help="best|1080p|720p|480p|worst"),
     resolve_only: bool = typer.Option(
@@ -725,12 +800,19 @@ def play(
         help="Stream from a provider even if the episode is already downloaded.",
     ),
 ) -> None:
-    """Search for a title, pick the best match, and play an episode.
+    """Play a show, from where you left off. `play` itself is optional.
+
+    `anime frieren` carries on with Frieren. `anime one piece 1100` plays that
+    episode, and so do `anime one piece e1100` and `anime attack on titan s2e5`.
 
     An episode you have already downloaded plays from disk, which needs no
     network and no provider. Pass --stream to fetch it anyway.
     """
-    _run(_play(query, episode, dub, quality, resolve_only, stream))
+    _run(_play(" ".join(title), episode, dub, quality, resolve_only, stream))
+
+
+# What people type first. An alias costs less than telling them the right word.
+app.command("watch", hidden=True)(play)
 
 
 @app.command(name="continue")
@@ -762,18 +844,26 @@ def history(
 
 @app.command()
 def sources(
-    query: str = typer.Argument(..., help="Title to list sources for."),
+    title: list[str] = typer.Argument(
+        ..., help="Title to list sources for.",
+        metavar="TITLE...", autocompletion=_complete_title,
+    ),
     dub: bool = typer.Option(False, "--dub"),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """List every provider entry that matches a title (the source picker)."""
-    _run(_sources(query, dub, as_json))
+    _run(_sources(" ".join(title), dub, as_json))
 
 
 @app.command()
 def streams(
-    query: str = typer.Argument(..., help="Title to check."),
-    episode: float = typer.Option(1.0, "-e", "--episode", help="Episode number."),
+    title: list[str] = typer.Argument(
+        ..., help="Title, and the episode if you like.",
+        metavar="TITLE...", autocompletion=_complete_title,
+    ),
+    episode: float = typer.Option(
+        None, "-e", "--episode", help="Episode number. Default: your next one."
+    ),
     dub: bool = typer.Option(False, "--dub", help="Dubbed audio."),
     quality: str = typer.Option(None, "-q", "--quality", help="best|1080p|720p|480p|worst"),
     as_json: bool = typer.Option(False, "--json"),
@@ -781,7 +871,7 @@ def streams(
     """Measure every source for an episode -- its real resolution and whether
     it has subtitles in your language -- ranked in the order `anime play`
     would try them. Nothing is played and no provider is marked down."""
-    _run(_streams(query, episode, dub, quality, as_json))
+    _run(_streams(" ".join(title), episode, dub, quality, as_json))
 
 
 # --------------------------------------------------------------------------- #
@@ -848,8 +938,11 @@ def sync_pull() -> None:
 
 @app.command()
 def download(
-    query: str = typer.Argument(..., help="Title to download."),
-    episode: str = typer.Option("1", "-e", "--episode",
+    title: list[str] = typer.Argument(
+        ..., help="Title, then the episodes: 5, 1-12 or 1,3,5. Default: your next one.",
+        metavar="TITLE...", autocompletion=_complete_title,
+    ),
+    episode: str = typer.Option(None, "-e", "--episode",
                                 help="Episode(s): 5, a range 1-12, or a list 1,3,5."),
     dub: bool = typer.Option(False, "--dub"),
     quality: str = typer.Option(None, "-q", "--quality"),
@@ -859,7 +952,7 @@ def download(
     Batches skip episodes already on disk, so re-running resumes where it left
     off, and one failed episode never aborts the rest.
     """
-    _run(_download(query, episode, dub, quality))
+    _run(_download(" ".join(title), episode, dub, quality))
 
 
 @app.command()
@@ -905,30 +998,39 @@ def prefetch(
 
 @app.command()
 def next(
-    query: str = typer.Argument(..., help="Title to find the sequel of."),
+    title: list[str] = typer.Argument(
+        ..., help="Title to find the sequel of.",
+        metavar="TITLE...", autocompletion=_complete_title,
+    ),
     as_json: bool = typer.Option(False, "--json", help="Show the sequel; don't play."),
 ) -> None:
     """Find and play the next season (sequel) of a show."""
-    _run(_next(query, as_json))
+    _run(_next(" ".join(title), as_json))
 
 
 @app.command()
 def recommend(
-    query: str = typer.Argument(..., help="A show you liked."),
+    title: list[str] = typer.Argument(
+        ..., help="A show you liked.",
+        metavar="TITLE...", autocompletion=_complete_title,
+    ),
     limit: int = typer.Option(15, "-n", "--limit", min=1),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """Suggest shows for people who liked a title (AniList recommendations)."""
-    _run(_recommend(query, limit, as_json))
+    _run(_recommend(" ".join(title), limit, as_json))
 
 
 @app.command()
 def related(
-    query: str = typer.Argument(..., help="Title to show related works for."),
+    title: list[str] = typer.Argument(
+        ..., help="Title to show related works for.",
+        metavar="TITLE...", autocompletion=_complete_title,
+    ),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """List prequels, sequels, side stories and movies tied to a show."""
-    _run(_related(query, as_json))
+    _run(_related(" ".join(title), as_json))
 
 
 @app.command(name="list")
@@ -945,26 +1047,64 @@ def list_cmd(
 
 @app.command()
 def rate(
-    query: str = typer.Argument(..., help="Title on your list."),
+    title: list[str] = typer.Argument(
+        ..., help="Title on your list.",
+        metavar="TITLE...", autocompletion=_complete_title,
+    ),
     score: float = typer.Argument(..., help="Score 0–10."),
 ) -> None:
     """Set a show's score on AniList (matched against your list)."""
-    _run(_rate_or_status(query, score=score))
+    _run(_rate_or_status(" ".join(title), score=score))
 
 
 @app.command()
 def status(
-    query: str = typer.Argument(..., help="Title on your list."),
+    title: list[str] = typer.Argument(
+        ..., help="Title on your list.",
+        metavar="TITLE...", autocompletion=_complete_title,
+    ),
     new_status: str = typer.Argument(..., help="watching|planning|completed|paused|dropped|rewatching"),
 ) -> None:
     """Move a show to a different list status on AniList."""
-    _run(_rate_or_status(query, new_status=new_status))
+    _run(_rate_or_status(" ".join(title), new_status=new_status))
 
 
 @app.command()
-def unmark(query: str = typer.Argument(..., help="Title to clear progress for.")) -> None:
-    """Clear all local watch progress for a show (undo a mark / forget it)."""
-    _run(_unmark(query))
+def unmark(
+    title: list[str] = typer.Argument(
+        ..., help="Title to clear progress for.",
+        metavar="TITLE...", autocompletion=_complete_title,
+    ),
+) -> None:
+    """Forget your progress in a show, on this machine. `undo` brings it back."""
+    _run(_unmark(" ".join(title)))
+
+
+@app.command()
+def undo() -> None:
+    """Take back the last mark, unmark or favorite. Run it again to go further back."""
+    _run(_undo())
+
+
+@app.command(name="export")
+def export_library(
+    file: Path = typer.Argument(None, dir_okay=False, help="Where to save it."),
+) -> None:
+    """Save your library to a file: progress, history and favorites, as JSON.
+
+    A backup, a way to move to another computer (`anime import` there), or your
+    own data to do as you like with.
+    """
+    _run(_export(file))
+
+
+@app.command(name="import")
+def import_library(
+    file: Path = typer.Argument(..., exists=True, dir_okay=False, help="An exported library."),
+) -> None:
+    """Add an exported library to this one. Nothing you have is deleted, and where
+    both know an episode the more recent of the two is kept."""
+    _run(_import(file))
 
 
 @app.command()
@@ -975,8 +1115,11 @@ def stats(as_json: bool = typer.Option(False, "--json")) -> None:
 
 @app.command()
 def mark(
-    query: str = typer.Argument(..., help="Title to mark."),
-    episode: float = typer.Option(..., "-e", "--episode", help="Episode watched."),
+    title: list[str] = typer.Argument(
+        ..., help="Title, then the episode you are up to.",
+        metavar="TITLE...", autocompletion=_complete_title,
+    ),
+    episode: float = typer.Option(None, "-e", "--episode", help="Episode watched."),
     single: bool = typer.Option(
         False, "--single", help="Mark only this episode (not 1..N). Local only."
     ),
@@ -992,20 +1135,33 @@ def mark(
     Because it *sets* rather than adds, marking below where you already are
     would throw away progress; that is refused unless you pass --force.
     `--single` marks one episode locally and never touches AniList, which has
-    no way to record "episode 5.5" on its own."""
-    _run(_mark(query, episode, single, force, as_json))
+    no way to record "episode 5.5" on its own.
+
+    `anime mark one piece 1100` and `anime mark "one piece" -e 1100` are the
+    same thing."""
+    _run(_mark(" ".join(title), episode, single, force, as_json))
 
 
 @favorite_app.command("add")
-def favorite_add(query: str = typer.Argument(..., help="Title to favorite.")) -> None:
+def favorite_add(
+    title: list[str] = typer.Argument(
+        ..., help="Title to favorite.",
+        metavar="TITLE...", autocompletion=_complete_title,
+    ),
+) -> None:
     """Add the best match for a title to favorites."""
-    _run(_favorite_add(query))
+    _run(_favorite_add(" ".join(title)))
 
 
 @favorite_app.command("rm")
-def favorite_rm(query: str = typer.Argument(..., help="Title to remove.")) -> None:
+def favorite_rm(
+    title: list[str] = typer.Argument(
+        ..., help="Title to remove.",
+        metavar="TITLE...", autocompletion=_complete_title,
+    ),
+) -> None:
     """Remove a favorite by title."""
-    _run(_favorite_rm(query))
+    _run(_favorite_rm(" ".join(title)))
 
 
 @favorite_app.command("ls")
@@ -1051,6 +1207,12 @@ async def _search(query, genre, year, fmt, status, sort, limit, as_json) -> None
         json.dump([_anime_dict(a) for a in animes], sys.stdout)
         sys.stdout.write("\n")
         return
+    if not animes:
+        if query and not filtered:
+            _no_match(query)
+        else:
+            err.print("[yellow]Nothing matches those filters.[/]")
+        raise typer.Exit(code=1)
     heading = f"Results for {escape(repr(query))}" if query else "Browse"
     _print_anime_table(heading, animes)
 
@@ -1062,10 +1224,7 @@ _STATUS_ORDER = ["watching", "rewatching", "paused", "planning", "completed", "d
 async def _next(query: str, as_json: bool) -> None:
     c = build_container()
     try:
-        anime = await c.search.best_match(query)
-        if anime is None:
-            err.print(f"[red]No anime found for[/] {escape(repr(query))}")
-            raise typer.Exit(code=1)
+        anime = (await _which(c, query)).anime
         sequel = await c.metadata.sequel(anime.id)
         if sequel is None:
             console.print(f"[dim]{escape(str(anime.title.preferred))} has no next season.[/]")
@@ -1074,9 +1233,10 @@ async def _next(query: str, as_json: bool) -> None:
             json.dump(_anime_dict(sequel), sys.stdout)
             sys.stdout.write("\n")
             return
-        err.print(f"[cyan]▶ Next season:[/] {escape(str(sequel.title.preferred))}")
+        place = await _carry_on(c, sequel)
         audio = Audio.DUB if load_config().playback.audio == "dub" else Audio.SUB
-        await c.playback.play_and_track(sequel, 1.0, audio=audio)
+        _announce(place.anime, place.up_next.episode, audio, place.up_next)
+        await c.playback.play_and_track(place.anime, place.up_next.episode, audio=audio)
     except AnimeShError as e:
         _print_failure(e)
         raise typer.Exit(code=2)
@@ -1087,10 +1247,7 @@ async def _next(query: str, as_json: bool) -> None:
 async def _recommend(query: str, limit: int, as_json: bool) -> None:
     c = build_container()
     try:
-        anime = await c.search.best_match(query)
-        if anime is None:
-            err.print(f"[red]No anime found for[/] {escape(repr(query))}")
-            raise typer.Exit(code=1)
+        anime = (await _which(c, query)).anime
         recs = await c.metadata.recommendations(anime.id, limit=limit)
     except AnimeShError as e:
         _print_failure(e)
@@ -1121,10 +1278,7 @@ _RELATION_ORDER = ["PARENT", "PREQUEL", "SEQUEL", "SIDE_STORY", "SPIN_OFF",
 async def _related(query: str, as_json: bool) -> None:
     c = build_container()
     try:
-        anime = await c.search.best_match(query)
-        if anime is None:
-            err.print(f"[red]No anime found for[/] {escape(repr(query))}")
-            raise typer.Exit(code=1)
+        anime = (await _which(c, query)).anime
         relations = await c.metadata.relations(anime.id)
     except AnimeShError as e:
         _print_failure(e)
@@ -1155,7 +1309,7 @@ async def _related(query: str, as_json: bool) -> None:
         table.add_row(
             _RELATION_LABELS.get(rel, rel.replace("_", " ").title()),
             a.title.preferred,
-            a.format.value,
+            a.format.label,
             str(a.episode_count or "—"),
             str(a.year or "—"),
         )
@@ -1264,18 +1418,80 @@ async def _rate_or_status(query, *, score=None, new_status=None) -> None:
         await c.aclose()
 
 
+async def _undo() -> None:
+    c = build_container()
+    try:
+        undone = await c.library_service.undo(c.tracker)
+    finally:
+        await c.aclose()
+    if undone is None:
+        console.print("[dim]Nothing to undo.[/]")
+        raise typer.Exit(code=1)
+    label, remark = undone
+    console.print(f"[green]Undone:[/] {escape(label)}. [dim]{escape(remark)}[/]")
+
+
+async def _export(file: Path | None) -> None:
+    c = build_container()
+    try:
+        data = await c.library_service.export()
+    finally:
+        await c.aclose()
+    text = json.dumps(data, ensure_ascii=False, indent=1)
+    if file is None and not sys.stdout.isatty():
+        sys.stdout.write(text + "\n")
+        return
+    file = file or Path(f"anime-sh-library-{date.today():%Y-%m-%d}.json")
+    file.write_text(text, encoding="utf-8")
+    console.print(f"[green]Saved[/] {_library_size(data)} to {escape(str(file.resolve()))}",
+                  soft_wrap=True)
+
+
+async def _import(file: Path) -> None:
+    try:
+        data = json.loads(file.read_text(encoding="utf-8-sig"))
+    except ValueError as e:
+        raise AnimeShError(f"{file.name} is not a JSON file ({e})") from e
+    c = build_container()
+    try:
+        added = await c.library_service.import_(data)
+    finally:
+        await c.aclose()
+    if not any(added[t] for t in ("progress", "history", "favorites")):
+        console.print("[dim]Nothing new in it: your library already has all of that.[/]")
+        return
+    console.print(f"[green]Added[/] {_library_size(added)}.")
+
+
+def _library_size(tables) -> str:
+    """ "1,204 episodes, 88 plays and 1 favorite", from rows or from counts."""
+    def count(table: str, one: str) -> str:
+        n = tables[table] if isinstance(tables[table], int) else len(tables[table])
+        return f"{n:,} {one}{'' if n == 1 else 's'}"
+
+    return (f"{count('progress', 'episode')}, {count('history', 'play')} "
+            f"and {count('favorites', 'favorite')}")
+
+
 async def _unmark(query: str) -> None:
     c = build_container()
     try:
-        anime = await c.search.best_match(query)
-        if anime is None:
-            err.print(f"[red]No anime found for[/] {escape(repr(query))}")
+        found = await _identify(c, query)
+        # Then anything else here by that name. The best match for "frieren" is
+        # season 1; if the progress is in season 2, that is what to clear.
+        shows = [found.anime] if found else []
+        shows += await c.library.find_anime_by_title(parse_request(query).query)
+        if not shows:
+            _no_match(query)
             raise typer.Exit(code=1)
-        removed = await c.library_service.unmark(anime.id)
-        console.print(
-            f"[yellow]Cleared[/] {removed} local progress row(s) for "
-            f"{escape(str(anime.title.preferred))}."
-        )
+        for anime in shows:
+            removed = await c.library_service.unmark(anime)
+            if removed:
+                console.print(f"[yellow]Cleared[/] your progress in {_name(anime)} "
+                              f"({removed} episode{'' if removed == 1 else 's'}). "
+                              "[dim]`anime undo` brings it back.[/]")
+                return
+        console.print(f"[dim]Nothing to clear: you have no progress in {_name(shows[0])}.[/]")
     finally:
         await c.aclose()
 
@@ -1349,14 +1565,16 @@ async def _anilist_progress(c, anime) -> int | None:
     return None
 
 
-async def _mark(query: str, episode: float, single: bool, force: bool,
+async def _mark(query: str, episode: float | None, single: bool, force: bool,
                 as_json: bool) -> None:
     c = build_container()
     try:
-        anime = await c.search.best_match(query)
-        if anime is None:
-            err.print(f"[red]No anime found for[/] {escape(repr(query))}")
-            raise typer.Exit(code=1)
+        found = await _which(c, query, episode)
+        anime, episode = found.anime, found.episode
+        if episode is None:
+            err.print(f"[red]Which episode of {_name(anime)}?[/] Add the one you are "
+                      "up to: [cyan]anime mark one piece 1100[/].")
+            raise typer.Exit(code=2)
 
         # A catch-up sets AniList progress to exactly this episode, so a mark
         # *below* where you already are throws away watch history — silently,
@@ -1376,7 +1594,8 @@ async def _mark(query: str, episode: float, single: bool, force: bool,
 
         try:
             numbers = await c.library_service.mark_watched(
-                anime, episode, single=single
+                anime, episode, single=single,
+                tracker_progress=None if single or c.tracker is None else current or 0,
             )
         except AnimeShError as e:
             _print_failure(e)
@@ -1389,12 +1608,11 @@ async def _mark(query: str, episode: float, single: bool, force: bool,
         # dropped it from "completed" back to "watching".
         if not single and c.tracker is not None and anime.id.anilist is not None:
             try:
-                await c.tracker.push(
+                synced = await c.tracker.push(
                     WatchProgress(anime.id, episode, 1, 1,
                                   datetime.now(timezone.utc), completed=True),
-                    total=anime.episode_count,
+                    total=anime.episode_count, lower=force,
                 )
-                synced = True
             except Exception as e:
                 err.print(f"[yellow]Marked locally, but AniList sync failed:[/] {escape(str(e))}")
         if as_json:
@@ -1527,9 +1745,9 @@ async def _random(play: bool) -> None:
         await c.aclose()
 
 
-async def _identify(c, query: str):
-    """Name the show the user asked for, falling back to what is already on this
-    machine when AniList cannot be reached.
+async def _identify(c, query: str, episode: float | None = None):
+    """The show (and episode, if one was named) that ``query`` means, falling
+    back to what is already on this machine when AniList cannot be reached.
 
     Playing a downloaded episode needs no network — except that identifying the
     title did, so an episode sitting on your disk was unplayable on a train
@@ -1537,15 +1755,108 @@ async def _identify(c, query: str):
     downloaded is in the local library, which is exactly the set that could have
     a file waiting.
     """
+    from ..app.identify import Identified, identify
+
+    request = parse_request(query, episode)
     try:
-        return await c.search.best_match(query)
+        return await identify(request, c.search, c.library_service)
     except AnimeShError as e:
-        local = await c.library.find_anime_by_title(query)
-        if not local:
+        # Same order as online: a number on the end belongs to the title if some
+        # title has it, and is an episode otherwise.
+        for words, wanted in (
+            (request.maybe_title, None), (request.query, request.episode)
+        ):
+            local = await c.library.find_anime_by_title(words) if words else []
+            if local:
+                break
+        else:
             raise
         err.print(f"[yellow]AniList is unavailable[/] [dim]({escape(str(e))})[/]")
-        err.print(f"[dim]Using your local library: {escape(str(local[0].title.preferred))}[/]")
-        return local[0]
+        err.print(f"[dim]Using your local library: {_name(local[0])}[/]")
+        return Identified(local[0], wanted)
+
+
+async def _which(c, query: str, episode: float | None = None):
+    """Like :func:`_identify`, but says so and exits when nothing matches."""
+    found = await _identify(c, query, episode)
+    if found is None:
+        _no_match(query)
+        raise typer.Exit(code=1)
+    return found
+
+
+def _no_match(query: str) -> None:
+    err.print(f"[red]No anime found for[/] {escape(repr(query))}")
+    err.print("[dim]Check the spelling, or try one distinctive word from the title.[/]")
+
+
+def _name(anime) -> str:
+    """The show's title, safe to put inside Rich markup."""
+    return escape(str(anime.title.preferred))
+
+
+async def _carry_on(c, anime):
+    """Where you are in ``anime``, moving on to the next season after a finale.
+
+    Says what it decided on the way. Exits when there is nothing to play yet.
+    """
+    from ..app.identify import find_place
+
+    place = await find_place(anime, c.library_service, c.metadata)
+    for done in place.finished:
+        err.print(f"[dim]You have finished {_name(done)}.[/]")
+    if not place.up_next.playable:
+        err.print(f"[yellow]{_why_not_yet(place.anime, place.up_next)}[/]")
+        raise typer.Exit(code=1)
+    return place
+
+
+def _why_not_yet(anime, up: NextUp) -> str:
+    """Why there is nothing to play in a show, as Rich markup."""
+    if up.state is State.FINISHED:
+        return f"You have watched all of {_name(anime)}. Add e1 to watch it again."
+    return f"{_name(anime)}: episode {up.episode:g} {_airs(up.airs_at)}."
+
+
+def _airs(at: datetime | None) -> str:
+    """ "airs in 3d 4h (Sat 26 Dec, 20:30)", in local time."""
+    if at is None:
+        return "has not aired yet"
+    return f"airs {countdown(at)} ({at.astimezone():%a %d %b, %H:%M})"
+
+
+def _doubtful(anime, episode: float) -> bool:
+    """Whether AniList gives a reason to think ``episode`` does not exist (yet)."""
+    due = air_date(anime, episode)
+    return (due is not None and due > datetime.now(timezone.utc)) or (
+        anime.episode_count is not None and episode > anime.episode_count
+    )
+
+
+async def _has_episode(c, anime, episode: float, audio: Audio) -> bool:
+    """Whether any provider lists ``episode``. When none does, says when it airs
+    or which episodes there are. A provider that cannot be asked proves nothing."""
+    available = await c.playback.available_episodes(anime, audio=audio)
+    if not available or episode in available:
+        return bool(available) or not _doubtful(anime, episode)
+    due = air_date(anime, episode)
+    late = due is None or due <= datetime.now(timezone.utc)
+    err.print(f"[yellow]Episode {episode:g} {'is not out' if late else _airs(due)}.[/] "
+              f"[dim]You can watch {_ep_list(available)}.[/]")
+    return False
+
+
+def _announce(anime, episode: float, audio: Audio, up: NextUp | None = None) -> None:
+    """Say what is about to play. ``up`` is passed when nobody asked for this
+    episode by number, and then so is the reason it is this one."""
+    why = ""
+    if up is not None and up.last is not None:
+        why = (f"resuming at {clock(up.last.position_s)}" if up.state is State.RESUME
+               else f"you finished {up.last.episode:g}")
+    err.print(
+        f"[cyan]▶[/] {_name(anime)} — Episode {episode:g} ({audio.value.lower()})"
+        + (f" [dim]· {why}[/]" if why else "")
+    )
 
 
 async def _play(query, episode, dub, quality, resolve_only, stream=False) -> None:
@@ -1557,11 +1868,13 @@ async def _play(query, episode, dub, quality, resolve_only, stream=False) -> Non
     c = build_container(config)
     audio = Audio.DUB if (dub or config.playback.audio == "dub") else Audio.SUB
     try:
-        anime = await _identify(c, query)
-        if anime is None:
-            err.print(f"[red]No anime found for[/] {escape(repr(query))}")
-            raise typer.Exit(code=1)
-        err.print(f"[cyan]▶[/] {escape(str(anime.title.preferred))} — Episode {episode:g} ({audio.value.lower()})")
+        found = await _which(c, query, episode)
+        anime, episode, up = found.anime, found.episode, None
+        if episode is None:
+            place = await _carry_on(c, anime)
+            anime, up = place.anime, place.up_next
+            episode = up.episode
+        _announce(anime, episode, audio, up)
 
         # An episode already on disk needs no provider, and asking anyway is
         # what would break this on a train: `available_episodes` fans out over
@@ -1574,22 +1887,17 @@ async def _play(query, episode, dub, quality, resolve_only, stream=False) -> Non
         if have_local:
             err.print("[dim]Playing your download — no provider needed.[/]")
 
-        if not resolve_only and not have_local:
+        if not resolve_only:
             # Status lines from playback ("Episode 5/12 — trying HD-1…",
             # "Next episode: 6/12", "Skipped intro") land on stderr.
             c.playback.set_on_event(_print_event)
-            available = await c.playback.available_episodes(anime, audio=audio)
-            if available:
-                planned = f" of {anime.episode_count} planned" if anime.episode_count else ""
-                err.print(
-                    f"[dim]{len(available)} episode(s) available{planned}: "
-                    f"{_ep_list(available)}[/]"
-                )
-                if episode not in available:
-                    err.print(f"[yellow]Episode {episode:g} isn't available (yet).[/]")
-                    raise typer.Exit(code=1)
-        elif have_local and not resolve_only:
-            c.playback.set_on_event(_print_event)
+        if not resolve_only and not have_local and _doubtful(anime, episode):
+            # Worth asking before a long search for something that likely does
+            # not exist. Only then: it takes every provider's episode list, and
+            # waiting 5 to 10 seconds for that before each episode, to print
+            # numbers nobody needed, was about half the time it took to play one.
+            if not await _has_episode(c, anime, episode, audio):
+                raise typer.Exit(code=1)
 
         if resolve_only:
             # allow_local, because this reports what `anime play` *would* do.
@@ -1615,8 +1923,16 @@ async def _play(query, episode, dub, quality, resolve_only, stream=False) -> Non
             sys.stdout.write("\n")
         else:
             if not have_local:
-                err.print("[dim]Searching providers and resolving stream…[/]")
-            await c.playback.play_and_track(anime, episode, audio=audio)
+                err.print("[dim]Finding a stream…[/]")
+            try:
+                await c.playback.play_and_track(anime, episode, audio=audio)
+            except NoStreamsFound as e:
+                _print_failure(e)
+                # Now the list earns its wait: it says what there is instead.
+                if await _has_episode(c, anime, episode, audio):
+                    err.print("[dim]The sources do list it, so this may pass: "
+                              "try again in a minute.[/]")
+                raise typer.Exit(code=2) from e
     except AnimeShError as e:
         _print_failure(e)
         raise typer.Exit(code=2)
@@ -1797,6 +2113,7 @@ async def _continue(limit: int, as_json: bool) -> None:
         items = await c.library_service.continue_watching(limit=limit)
     finally:
         await c.aclose()
+    rows = [(it, next_up(it.anime, [it.progress])) for it in items]
     if as_json:
         json.dump(
             [
@@ -1813,38 +2130,35 @@ async def _continue(limit: int, as_json: bool) -> None:
                     "position_s": it.progress.position_s,
                     "duration_s": it.progress.duration_s,
                     "percent": round(it.progress.fraction * 100),
+                    # Whether there is anything to watch: "resume", "ready", or
+                    # "waiting" for an episode that has not aired.
+                    "state": up.state.value,
+                    "airs_at": up.airs_at.isoformat() if up.airs_at else None,
                 }
-                for it in items
+                for it, up in rows
             ],
             sys.stdout,
         )
         sys.stdout.write("\n")
         return
     if not items:
-        console.print("[dim]Nothing in progress. Go watch something![/]")
+        console.print("[dim]Nothing in progress. Start something with[/] anime <title>[dim].[/]")
         return
     table = Table(title="Continue Watching", title_justify="left", header_style="bold cyan")
     table.add_column("Title", style="bold")
     table.add_column("Episode", justify="right")
-    table.add_column("Progress", justify="right")
-    for it in items:
-        # A finished episode has no position, so a percentage of it said "0%" —
-        # which reads as untouched for the one state that means the opposite. Name
-        # the episode to watch and say it is ready, rather than measuring how far
-        # into it you are: nought.
-        if it.progress.fraction > 0:
-            status = f"{round(it.progress.fraction * 100)}%"
-        elif it.progress.resumable:
-            # Stopped inside this episode, but nothing reported how long it is,
-            # so there is no percentage to give -- only the fact that it resumes.
-            status = "resume"
-        else:
+    table.add_column("Status")
+    # What you can watch now, then what you are waiting for. Each half keeps its
+    # order, most recently watched first.
+    for it, up in sorted(rows, key=lambda row: not row[1].playable):
+        if up.state is State.RESUME:
+            # No percentage when nothing reported how long the episode is.
+            status = f"{round(up.fraction * 100)}%" if up.fraction > 0 else "resume"
+        elif up.playable:
             status = "ready"
-        table.add_row(
-            it.anime.title.preferred,
-            f"{it.progress.next_episode:g}",
-            status,
-        )
+        else:
+            status = f"[dim]{_airs(up.airs_at)}[/]"
+        table.add_row(_name(it.anime), f"{up.episode:g}", status)
     console.print(table)
 
 
@@ -1855,29 +2169,26 @@ async def _resume(dub: bool, quality: str | None) -> None:
     c = build_container(config)
     audio = Audio.DUB if (dub or config.playback.audio == "dub") else Audio.SUB
     try:
-        items = await c.library_service.continue_watching(limit=1)
+        items = await c.library_service.continue_watching(limit=500)
         if not items:
-            err.print("[yellow]Nothing to resume.[/]")
+            err.print("[yellow]Nothing to resume.[/] Start something with "
+                      "[cyan]anime <title>[/].")
             raise typer.Exit(code=1)
-        top = items[0]
-        # `progress.episode` is the FURTHEST episode reached, which is usually one
-        # already finished — Continue Watching keeps a show listed after its latest
-        # episode is done, which is the point of it while a season is still airing.
-        # Playing that number replayed the episode you had just watched and
-        # announced it "at 0s". The TUI never did this: it asks the same question
-        # per row and acts on the answer.
-        episode = top.progress.next_episode
-        if top.progress.resumable:
-            err.print(
-                f"[cyan]▶[/] Resuming {escape(str(top.anime.title.preferred))} — "
-                f"Episode {episode:g} at {top.progress.position_s}s"
-            )
-        else:
-            err.print(
-                f"[cyan]▶[/] {escape(str(top.anime.title.preferred))} — Episode {episode:g} "
-                f"(you finished {top.progress.episode:g})"
-            )
-        await c.playback.play_and_track(top.anime, episode, audio=audio)
+        # The most recent show with an episode to watch. The most recent show
+        # full stop is often one you have caught up on, and its next episode does
+        # not exist yet.
+        rows = [(it.anime, next_up(it.anime, [it.progress])) for it in items]
+        ready = [row for row in rows if row[1].playable]
+        if not ready:
+            err.print("[yellow]You are caught up on everything.[/]")
+            dated = [(u.airs_at, a, u) for a, u in rows if u.airs_at]
+            if dated:
+                _, anime, up = min(dated, key=lambda row: row[0])
+                err.print(f"Next is {_why_not_yet(anime, up)}")
+            raise typer.Exit(code=1)
+        anime, up = ready[0]
+        _announce(anime, up.episode, audio, up)
+        await c.playback.play_and_track(anime, up.episode, audio=audio)
     except AnimeShError as e:
         _print_failure(e)
         raise typer.Exit(code=2)
@@ -1935,12 +2246,9 @@ async def _history(limit: int, as_json: bool) -> None:
 async def _favorite_add(query: str) -> None:
     c = build_container()
     try:
-        anime = await _identify(c, query)
-        if anime is None:
-            err.print(f"[red]No anime found for[/] {escape(repr(query))}")
-            raise typer.Exit(code=1)
-        await c.library_service.add_favorite(anime)
-        console.print(f"[green]★[/] Favorited {escape(str(anime.title.preferred))}")
+        anime = (await _which(c, query)).anime
+        await c.library_service.set_favorite(anime, True)
+        console.print(f"[green]★[/] Favorited {_name(anime)}")
     finally:
         await c.aclose()
 
@@ -1948,12 +2256,18 @@ async def _favorite_add(query: str) -> None:
 async def _favorite_rm(query: str) -> None:
     c = build_container()
     try:
-        anime = await _identify(c, query)
+        # Looked for among the favorites, not among all anime. The best match for
+        # "frieren" is season 1, so with season 2 favorited this used to announce
+        # that it had removed a show that was never in the list.
+        from ..app.identify import among
+
+        anime = among([f.anime for f in await c.library_service.favorites()], query)
         if anime is None:
-            err.print(f"[red]No anime found for[/] {escape(repr(query))}")
+            err.print(f"[yellow]No favorite matches[/] {escape(repr(query))}[yellow].[/] "
+                      "[dim]`anime favorite ls` lists them.[/]")
             raise typer.Exit(code=1)
-        await c.library_service.remove_favorite(anime.id)
-        console.print(f"[yellow]☆[/] Removed {escape(str(anime.title.preferred))} from favorites")
+        await c.library_service.set_favorite(anime, False)
+        console.print(f"[yellow]☆[/] Removed {_name(anime)} from favorites")
     finally:
         await c.aclose()
 
@@ -1965,10 +2279,10 @@ async def _streams(query, episode, dub, quality, as_json) -> None:
     c = build_container(config)
     audio = Audio.DUB if (dub or config.playback.audio == "dub") else Audio.SUB
     try:
-        anime = await _identify(c, query)
-        if anime is None:
-            err.print(f"[red]No anime found for[/] {escape(repr(query))}")
-            raise typer.Exit(code=1)
+        found = await _which(c, query, episode)
+        anime, episode = found.anime, found.episode
+        if episode is None:
+            episode = next_up(anime, await c.library_service.progress_for(anime.id)).episode
         if not as_json:
             err.print(
                 f"[dim]Measuring every source for {escape(str(anime.title.preferred))} "
@@ -2027,10 +2341,7 @@ async def _sources(query, dub, as_json) -> None:
     c = build_container(config)
     audio = Audio.DUB if (dub or config.playback.audio == "dub") else Audio.SUB
     try:
-        anime = await _identify(c, query)
-        if anime is None:
-            err.print(f"[red]No anime found for[/] {escape(repr(query))}")
-            raise typer.Exit(code=1)
+        anime = (await _which(c, query)).anime
         options = await c.playback.list_sources(anime, audio=audio)
     finally:
         await c.aclose()
@@ -2065,8 +2376,12 @@ async def _download(query, episode, dub, quality) -> None:
     config = load_config()
     if quality:
         config.playback.quality = quality
+    if episode is None:
+        query, episode = split_range(query)
     try:
-        numbers = _parse_episode_spec(episode)
+        # None: a single number, or nothing, on the end of the title. Whether
+        # that number is an episode is only known once the show is.
+        numbers = _parse_episode_spec(episode) if episode is not None else None
     except ValueError as e:
         # The parser knows *why* — "covers 999999999 episodes", "asks for a
         # negative episode". Swallowing that for one generic line made a
@@ -2074,7 +2389,7 @@ async def _download(query, episode, dub, quality) -> None:
         err.print(f"[red]Bad episode spec[/] {escape(repr(episode))}: {escape(str(e))}")
         err.print("[dim]Use 5, a range 1-12, or a list 1,3,5.[/]")
         raise typer.Exit(code=1)
-    if not numbers:
+    if numbers is not None and not numbers:
         err.print("[red]No episodes to download.[/]")
         raise typer.Exit(code=1)
 
@@ -2084,10 +2399,13 @@ async def _download(query, episode, dub, quality) -> None:
         if not c.download.available():
             err.print("[red]ffmpeg not found on PATH.[/] Install it (see `anime doctor`).")
             raise typer.Exit(code=1)
-        anime = await _identify(c, query)
-        if anime is None:
-            err.print(f"[red]No anime found for[/] {escape(repr(query))}")
-            raise typer.Exit(code=1)
+        found = await _which(c, query, numbers[0] if numbers else None)
+        anime = found.anime
+        if numbers is None and found.episode is not None:
+            numbers = [found.episode]
+        elif numbers is None:
+            place = await _carry_on(c, anime)
+            anime, numbers = place.anime, [place.up_next.episode]
 
         span = _ep_list(numbers) if len(numbers) > 1 else f"{numbers[0]:g}"
         err.print(f"[cyan]⬇[/] {escape(str(anime.title.preferred))} — Episode(s) {span}")
@@ -2566,10 +2884,10 @@ def _print_anime_table(heading: str, animes: list) -> None:
     for a in animes:
         table.add_row(
             a.title.preferred,
-            a.format.value,
+            a.format.label,
             str(a.episode_count or "—"),
             f"{a.season.value.title()} {a.year}" if a.season and a.year else (str(a.year) if a.year else "—"),
-            a.status.value.replace("_", " ").title(),
+            a.status.label,
         )
     console.print(table)
 
@@ -2608,15 +2926,49 @@ def _one_line_error(e: BaseException) -> str | None:
     return None
 
 
+#: How `anime --help` is laid out: what you are trying to do, most used first.
+_PANELS = {
+    "Watch": "play continue resume next random download downloads prefetch",
+    "Find something": "search trending seasonal calendar recommend related",
+    "Your library": "mark unmark undo favorite history stats wrapped export import",
+    "AniList": "auth list status rate sync",
+    "Setup and trouble": "doctor config themes providers sources streams cache version",
+}
+
+
+def _arrange_help() -> None:
+    place = {name: (i, panel) for i, (name, panel) in enumerate(
+        (name, panel) for panel, names in _PANELS.items() for name in names.split())}
+
+    def name_of(info) -> str:
+        return info.name or info.callback.__name__
+
+    for info in (*app.registered_commands, *app.registered_groups):
+        if name_of(info) in place:
+            info.rich_help_panel = place[name_of(info)][1]
+    app.registered_commands.sort(key=lambda info: place.get(name_of(info), (99,))[0])
+
+
+_arrange_help()
+
+
 def main() -> None:
+    from . import log
+
     _force_utf8()
+    log.start()
     # git-style sugar: `anime <query>` -> `anime play <query>`. Only a bare
     # first arg that isn't a known command (and isn't an option) is rewritten.
     argv = sys.argv[1:]
     known = _known_commands()
+    if argv and argv[0] == "help":
+        # `anime help`, `anime help mark`. Refusing it, only to say that the
+        # command is spelled --help, helped nobody.
+        argv = [*argv[1:], "--help"]
+        sys.argv[1:] = argv
     if known and argv and argv[0] not in known and not argv[0].startswith("-"):
         # ...but a mistyped or guessed *command* must not become a search.
-        hint = _command_suggestion(argv[0], known)
+        hint = _command_suggestion(argv[0], known, argv[1:])
         if hint is not None:
             err.print(hint)
             raise SystemExit(2)

@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from time import monotonic
 from typing import Awaitable, Callable
 
+from textual import work
 from textual.app import App
 from textual.binding import Binding
 from textual.screen import Screen
@@ -22,8 +23,10 @@ from ..app.playback import PlaybackService
 from ..app.search import SearchService
 from ..app.settings import SettingsService
 from ..domain.events import event_kind
-from ..domain.models import Audio
+from ..domain.models import Anime, Audio
 from ..domain.ports import MetadataSource
+from .guard import guarded
+from .palette import AnimeCommands, AnimePalette
 from .screens.home import HomeScreen
 from .themes import register as register_themes
 
@@ -64,20 +67,25 @@ _WARN_KINDS = frozenset({"attempt_failed", "warning"})
 class AnimeShApp(App):
     CSS_PATH = "app.tcss"
     TITLE = "anime-sh"
+    #: What Ctrl+P finds. Instead of the framework's commands, not beside them.
+    COMMANDS = {AnimeCommands}
+
+    # The descriptions are what Ctrl+P lists, so they say what happens.
     BINDINGS = [
         Binding("q", "quit", "Quit"),
-        Binding("/", "focus_search", "Search"),
-        Binding("l", "my_list", "My List"),
+        Binding("/", "focus_search", "Search for a show"),
+        Binding("l", "my_list", "My AniList list"),
+        Binding("u", "undo", "Undo the last mark or favourite"),
         # One Settings screen with tabs. `t` and `p` predate it and still land
         # on the tab they always meant, so nobody's muscle memory breaks.
         Binding("comma", "settings", "Settings"),
-        Binding("t", "settings('appearance')", "Theme"),
+        Binding("t", "settings('appearance')", "Change the theme"),
         # Which sources are searched was only reachable through
         # `anime providers enable|disable` — a thing you had to know existed,
         # and the setting most worth reaching when nothing will play.
-        Binding("p", "settings('sources')", "Providers"),
+        Binding("p", "settings('sources')", "Choose which sources are searched"),
         # priority so `?` opens help even while the search box has focus.
-        Binding("question_mark", "help", "Help", priority=True),
+        Binding("question_mark", "help", "Show every key", priority=True),
         Binding("escape", "back", "Back", show=False),
     ]
 
@@ -182,6 +190,35 @@ class AnimeShApp(App):
         # The box takes a row; a short window's hero gives it back.
         getattr(self.screen, "relayout_hero", lambda: None)()
         box.focus()
+
+    def action_command_palette(self) -> None:
+        if not AnimePalette.is_open(self):
+            self.push_screen(AnimePalette())
+
+    def library_changed(self) -> None:
+        """Redraw whatever the current screen drew from the library."""
+        getattr(self.screen, "library_changed", lambda: None)()
+
+    @work(group="library-write")
+    @guarded("Couldn't undo that")
+    async def action_undo(self) -> None:
+        undone = await self.services.library.undo(self.services.tracker)
+        if undone is None:
+            self.notify("Nothing to undo.")
+            return
+        label, remark = undone
+        self.notify(f"Undone: {label}. {remark}".rstrip())
+        self.library_changed()
+
+    @work(group="library-write")
+    @guarded("Couldn't change your favourites")
+    async def toggle_favorite(self, anime: Anime) -> None:
+        library, title = self.services.library, anime.title.preferred
+        wanted = not await library.is_favorite(anime.id)
+        await library.set_favorite(anime, wanted)
+        self.notify(f"Added {title} to your favourites" if wanted
+                    else f"Removed {title} from your favourites · u undoes it")
+        self.library_changed()
 
     def action_help(self) -> None:
         from .screens.help import HelpScreen

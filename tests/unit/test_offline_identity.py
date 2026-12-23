@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from types import SimpleNamespace
 
 import pytest
 import typer
@@ -21,6 +22,8 @@ import typer
 from anime_sh.cli import main as cli_main
 from anime_sh.domain.errors import MetadataError
 from anime_sh.domain.models import Anime, AnimeId, Status, Title
+
+from .fakes import NothingWatched
 
 FRIEREN = Anime(
     id=AnimeId(anilist=154587),
@@ -52,15 +55,15 @@ class _Library:
         return [a for a in self.known if query.lower() in a.title.preferred.lower()]
 
 
-class _LibraryService:
+class _LibraryService(NothingWatched):
     def __init__(self):
         self.favorited, self.unfavorited = [], []
 
-    async def add_favorite(self, anime):
-        self.favorited.append(anime.id)
+    async def set_favorite(self, anime, favorite):
+        (self.favorited if favorite else self.unfavorited).append(anime.id)
 
-    async def remove_favorite(self, anime_id):
-        self.unfavorited.append(anime_id)
+    async def favorites(self):
+        return [SimpleNamespace(anime=FRIEREN)]
 
 
 class _Playback:

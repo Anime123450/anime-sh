@@ -136,6 +136,6 @@ def test_the_guard_itself_cannot_pass_on_a_coincidence():
     assert "t" in keys, "the theme key is missing from the cheat sheet"
     # A letter that appears in the prose but is bound to nothing must not read
     # as documented.
-    assert "w" not in keys, (
+    assert "z" not in keys, (
         "the guard is matching prose again, not the sheet's key column"
     )
