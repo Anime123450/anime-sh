@@ -4,6 +4,8 @@ All notable changes to anime-sh. Format loosely follows Keep a Changelog.
 
 ## [Unreleased]
 
+## [0.2.94] - 2026-12-23
+
 ### Changed
 - **The home and detail screens say each thing once.** With the facts column on
   screen, the text beside the poster no longer repeats the score, studio, year,
