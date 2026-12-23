@@ -371,10 +371,21 @@ class DetailScreen(Screen):
         self.set_class(wide, "-wide")
         with contextlib.suppress(Exception):
             self.query_one("#detail-left").styles.width = left if wide else "100%"
-        with contextlib.suppress(Exception):
-            self.query_one("#detail-franchise", FranchisePanel).display = wide
+        self._show_franchise()
         self._layout_size = (width, height)
         self._refresh_header()
+
+    def _show_franchise(self) -> None:
+        """Show the franchise panel where it fits and has another entry to list.
+
+        It sits last in its column, so arriving late moves nothing. Shown
+        empty, it was a heading over a third of a wide screen of nothing: for
+        good on a standalone show, and until the lookup landed on the rest.
+        """
+        with contextlib.suppress(Exception):
+            panel = self.query_one("#detail-franchise", FranchisePanel)
+            entries = panel.franchise.entries if panel.franchise else ()
+            panel.display = self.has_class("-wide") and len(entries) > 1
 
     def _info_width(self) -> int:
         """Columns the metadata panel has beside the poster."""
@@ -461,6 +472,7 @@ class DetailScreen(Screen):
             try:
                 fp = self.query_one("#detail-franchise", FranchisePanel)
                 fp.set_franchise(f)
+                self._show_franchise()
             except Exception:
                 pass
         except Exception as e:
@@ -470,9 +482,10 @@ class DetailScreen(Screen):
         try:
             ep_lv = self.query_one("#episodes", ListView)
             fp_lv = self.query_one("#franchise-list", ListView)
+            panel = self.query_one("#detail-franchise", FranchisePanel)
         except Exception:
             return
-        if not fp_lv.display and not self.has_class("-wide"):
+        if not panel.display:
             return
         if fp_lv.has_focus:
             ep_lv.focus()
@@ -1301,7 +1314,13 @@ class DetailScreen(Screen):
         lines.append(meta_line(a))
         nxt = next_episode_line(a)
         if nxt:
-            lines.append(f"[b $background on $success] ● next [/] {nxt}")
+            chip = f"[b $background on $success] ● next [/] {nxt}"
+            # Beside the score, not under it: two filled chips stacked flush
+            # read as one block. 9 cells of badge, 3 of gap, 9 of chip.
+            if a.average_score and 21 + len(nxt) <= self._info_width():
+                lines[-1] += f"   {chip}"
+            else:
+                lines.append(chip)
         if a.genres:
             lines.append(f"[$secondary]{' · '.join(a.genres[:5])}[/]")
         synopsis = self._synopsis_block(clean_synopsis(a.synopsis))

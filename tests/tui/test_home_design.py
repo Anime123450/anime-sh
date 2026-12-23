@@ -606,3 +606,31 @@ async def test_the_page_has_even_margins(size):
         stride = [c.region.width + c.styles.margin.right for c in shelf.cards]
         runs = {sum(stride[i:i + fit]) for i in range(len(stride) - fit + 1)}
         assert len(runs) == 1, (size, runs)
+
+
+async def test_a_refill_repaints_the_hero_for_the_card_it_leaves_selected():
+    """The hero is never left blank, or on a show the shelf no longer leads with.
+
+    Continue Watching is refilled several times on launch. Focus could land
+    while a refill had the shelf empty, so there was no card to paint; the
+    refill then finished with the cursor still on index 0, which is no change,
+    so nothing painted it either. The app opened on an empty band a third of
+    the screen tall until an arrow key was pressed.
+    """
+    from anime_sh.tui.screens.home import SECTIONS
+
+    app = _app()
+    async with app.run_test(size=(120, 40)) as pilot:
+        await _settle(app, pilot)
+        home = app.screen
+        shelf = home.query_one("#continue", Shelf)
+        assert app.focused is shelf, "test premise: the cursor is on Continue Watching"
+        assert shelf.index == 0
+
+        sec = next(s for s in SECTIONS if s.list_id == "#continue")
+        await home._fill_shelf(sec, [(_anime(700, "Zenshu"), "ep 1", 1.0, 0.1),
+                                     (_anime(701, "Orb"), "ep 2", 2.0, 0.2)])
+        await _settle(app, pilot)
+
+        hero = str(home.query_one("#hero-text").render())
+        assert "Zenshu" in hero, f"the hero was not repainted after the refill: {hero[:60]!r}"
