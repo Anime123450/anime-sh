@@ -106,7 +106,7 @@ class FranchiseItem(ListItem):
 
         # 4. Title
         if e.is_current:
-            title_str = f"[b $primary]{self.entry_title}[/] [dim $primary](current)[/]"
+            title_str = f"[b $primary]{self.entry_title}[/]"
         elif not e.main_line:
             title_str = f"[dim]{self.entry_title}[/dim]"
         else:
@@ -134,9 +134,12 @@ class FranchiseItem(ListItem):
 
         # 7. Suggested indicator
         sugg_str = " [b $accent]→ up next[/] " if self.is_suggested and not e.is_current else ""
+        if e.is_current:
+            sugg_str = "[$primary]current[/]"
 
-        # "→ up next" rides in the side column: in the title column a long
-        # title's ellipsis would cut it off, and it's the cue that matters.
+        # "→ up next" and "current" ride in the side column: in the title column
+        # a long title's ellipsis would cut them off, and they are the cues that
+        # matter.
         main = f"{indent}{glyph} {kind_lbl} {title_str}"
         side = "  ".join(x for x in (sugg_str.strip(), meta_str, prog_str) if x)
         return main, side
@@ -153,7 +156,6 @@ class FranchisePanel(Vertical):
         background: $surface;
         padding: 0 1;
         margin: 1 0 0 0;
-        border-top: solid $border;
     }
     FranchisePanel #franchise-title {
         height: 1;

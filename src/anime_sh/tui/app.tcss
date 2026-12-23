@@ -322,6 +322,13 @@ ListView > ListItem.-highlight {
     background: $panel;
 }
 
+/* Textual tints a focused list 5% lighter. The rows paint their own surface
+   over it, so the tint only showed below the last row: a twelve-episode season
+   sat on a paler slab the height of the screen. The focused row says it. */
+ListView:focus {
+    background-tint: transparent;
+}
+
 ListView:focus > ListItem.-highlight {
     background: $primary 40%;
     border-left: thick $accent;

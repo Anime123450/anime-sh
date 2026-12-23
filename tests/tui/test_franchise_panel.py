@@ -312,3 +312,26 @@ async def test_franchise_rows_stay_one_line_with_progress_visible():
                 assert item.query_one(".fi-side").region.right <= item.region.right
             # The up-next cue survives a title long enough to be cut.
             assert "→ up next" in str(lv.children[1].query_one(".fi-side").render())
+
+
+async def test_a_standalone_show_has_no_empty_franchise_panel():
+    """Nothing related means no panel, and Tab does not go into a hidden list."""
+    s1 = _anime(1, "Standalone", eps=12)
+    only = FranchiseEntry(anime=s1, kind="season", main_line=True,
+                          status=EntryStatus.NOT_STARTED, watched=0, total=12,
+                          is_current=True)
+    svc = FakeFranchiseService(Franchise(entries=(only,), current_index=0,
+                                         suggested_index=None))
+    app = _make_franchise_app(franchise_svc=svc)
+
+    async with app.run_test(size=(190, 49)) as pilot:
+        await pilot.pause()
+        d = await _open_detail(app, pilot, s1)
+        assert d.has_class("-wide")
+        assert d.query_one("#detail-franchise", FranchisePanel).display is False
+
+        episodes = d.query_one("#episodes", ListView)
+        episodes.focus()
+        await pilot.press("tab")
+        await pilot.pause()
+        assert episodes.has_focus

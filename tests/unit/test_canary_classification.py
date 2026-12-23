@@ -20,7 +20,8 @@ from anime_sh.domain.models import (  # noqa: E402
     Anime, AnimeId, Audio, Episode, ProviderRef, Quality, Stream, StreamCandidate,
     StreamKind, Title,
 )
-from anime_sh.infra.http import CloudflareChallenge  # noqa: E402
+from anime_sh.infra.http import CloudflareChallenge, HttpClient  # noqa: E402
+from anime_sh.providers.anizone.provider import AnizoneProvider  # noqa: E402
 
 _ANIME = Anime(id=AnimeId(anilist=154587), title=Title(romaji="Frieren"))
 
@@ -232,3 +233,42 @@ async def test_genuinely_different_hosts_are_still_counted_as_hosts(monkeypatch)
     assert "3 hosts" in result["detail"]
     assert "labels" not in result["detail"]
     assert result["hosts"] == 3
+
+
+async def test_cloudflares_block_page_is_a_blocked_address_not_a_broken_provider(monkeypatch):
+    """CI runners get "Attention Required!", not the "Just a moment" interstitial.
+
+    Only the interstitial was recognised, so the block page read as a plain 403
+    and kept a "provider is failing" issue open while anizone was fine.
+    """
+    page = (
+        "<!DOCTYPE html>\n"
+        + '<!--[if IE 7]> <html class="no-js ie7 oldie" lang="en-US"> <![endif]-->\n' * 4
+        + "<head>\n<title>Attention Required! | Cloudflare</title>"
+    )
+
+    async def blocked(method, url, params, json, headers):
+        return 403, page, None
+
+    http = HttpClient(retries=0)
+    monkeypatch.setattr(http, "_send", blocked)
+    try:
+        await AnizoneProvider(http).find_sources(_ANIME, Audio.SUB)
+    except Exception as e:
+        assert _is_cloudflare(e), repr(e)
+    else:
+        raise AssertionError("a blocked request must not look like an empty result")
+
+
+async def test_an_origins_own_403_is_still_a_failure(monkeypatch):
+    async def forbidden(method, url, params, json, headers):
+        return 403, "<html><title>Forbidden</title></html>", None
+
+    http = HttpClient(retries=0)
+    monkeypatch.setattr(http, "_send", forbidden)
+    try:
+        await AnizoneProvider(http).find_sources(_ANIME, Audio.SUB)
+    except Exception as e:
+        assert not _is_cloudflare(e), repr(e)
+    else:
+        raise AssertionError("a 403 must not look like an empty result")
