@@ -125,3 +125,16 @@ def test_a_banner_with_no_subject_keeps_its_middle():
     Image = pytest.importorskip("PIL.Image")
     flat = Image.new("RGB", (1900, 400), (60, 70, 110))
     assert coverart.banner_window(flat, 975) == (1900 - 975) // 2
+
+
+def test_the_hero_prose_leaves_out_what_the_facts_column_says():
+    """Beside the facts column, score, studio, year and length are said once."""
+    from anime_sh.tui.preview import render
+
+    anime = _anime(average_score=72, studio="Studio KAI", year=2026, episode_count=12)
+    alone = render(anime, 64)
+    beside = render(anime, 64, facts_beside=True)
+    for fact in ("72%", "Studio KAI", "2026", "12 eps"):
+        assert fact in alone, f"premise: {fact} is in the prose when it stands alone"
+        assert fact not in beside, f"{fact} is printed beside the column that has it"
+    assert anime.format.value in beside

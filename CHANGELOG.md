@@ -4,7 +4,21 @@ All notable changes to anime-sh. Format loosely follows Keep a Changelog.
 
 ## [Unreleased]
 
+### Changed
+- **The home and detail screens say each thing once.** With the facts column on
+  screen, the text beside the poster no longer repeats the score, studio, year,
+  episode count and next episode. On the detail screen the score and the next
+  episode share a line, and "current" in the franchise list is no longer cut off
+  by a long title.
+- **The franchise panel shows only when there is a franchise.** On a standalone
+  show it was a heading over a third of a wide screen of nothing.
+
 ### Fixed
+- **The home screen no longer opens blank.** The band at the top, a third of the
+  screen, could stay empty until an arrow key was pressed. It now shows the
+  selected show as soon as the shelf fills.
+- A focused list no longer sits on a paler slab below its last row.
+- Selecting a show AniList has no full record for no longer crashes the preview.
 - **The Homebrew instructions work again.** Homebrew now refuses to load
   formulae from a tap nobody has trusted, so `brew tap` followed by
   `brew install anime-sh` failed. The README installs by the full name,
