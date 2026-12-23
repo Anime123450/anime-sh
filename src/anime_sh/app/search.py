@@ -175,14 +175,14 @@ def _rank_score(anime: Anime, norm_query: str, squash_query: str) -> float:
     t = anime.title
     best = 0.0
     primary = (t.romaji, t.english, t.native)
-    for c in (*primary, *t.synonyms):
+    for c in (*primary, *(_plain(p) for p in primary), *t.synonyms):
         if not c:
             continue
         # Synonyms are crowd-sourced aliases, not the show's name, and they are
         # noisy: an 89-popularity short listing "JoJo" as an alias outscored
         # JoJo's Bizarre Adventure, whose *title* merely starts with it. Discount
         # them just below a prefix match on a real title.
-        weight = 1.0 if c in primary else 0.94
+        weight = 0.94 if c in t.synonyms and c not in primary else 1.0
         nt = _norm(c)
         if not nt:
             continue
@@ -196,6 +196,12 @@ def _rank_score(anime: Anime, norm_query: str, squash_query: str) -> float:
             s = max(s, 0.75)
         if any(w.startswith(first) for w in nt.split()):
             s = max(s, 0.85)
+        # The words as typed, whole, somewhere in the title. "slime" is a word of
+        # "That Time I Got Reincarnated as a Slime" and only the start of one in
+        # "I've Been Killing Slimes for 300 Years"; scored alike, popularity had
+        # to settle it and could not.
+        if f" {norm_query} " in f" {nt} ":
+            s = max(s, _WHOLE_WORDS_SCORE)
         s *= weight
         if s > best:
             best = s
@@ -235,15 +241,32 @@ def _ranked(pool: list[Anime], query: str, limit: int) -> list[Anime]:
 # Tuned against 500 real titles plus the known-bad queries; see the tests.
 _EXACTNESS_WEIGHT = 0.05
 _POPULARITY_WEIGHT = 0.25
+_WHOLE_WORDS_SCORE = 0.92
 
 
 def _popularity_factor(popularity: int | None) -> float:
-    """Popularity on a 0–1 curve. Log-scaled because AniList popularity spans
-    five orders of magnitude, and the difference between 90 and 900 should not
-    count for as much as the difference between 90 and 400,000."""
+    """Popularity on a 0–1 curve, from a thousand people to a million.
+
+    Log-scaled, because the difference between 90 and 900 should not count for
+    as much as the difference between 90 and 400,000. The scale starts at a
+    thousand rather than at one: below that nothing is anybody's likely meaning,
+    and spending half the range on it left "Fate/Zero Café" (6 thousand) level
+    with Fate/Zero (356 thousand) for a search that said "fate".
+    """
     if not popularity or popularity <= 0:
         return 0.0
-    return min(math.log10(popularity) / 6.0, 1.0)
+    return max(0.0, min((math.log10(popularity) - 3.0) / 3.0, 1.0))
+
+
+#: "(2011)" and "(TV)" tell two productions apart; they are not part of the name
+#: anybody types. Left in, "hunter x hunter" was an exact match for the 1999
+#: series and only a prefix of the 2011 one that six times as many people watch.
+_DISAMBIGUATOR = re.compile(r"\s*\((?:(?:19|20)\d\d|TV)\)\s*$", re.I)
+
+
+def _plain(title: str | None) -> str | None:
+    """The title without a trailing "(2011)" or "(TV)"."""
+    return _DISAMBIGUATOR.sub("", title) if title else title
 
 
 def _exactly_titled(anime: Anime, query: str, norm_query: str) -> int:
@@ -255,8 +278,12 @@ def _exactly_titled(anime: Anime, query: str, norm_query: str) -> int:
     the entire difference between two seasons.
     """
     raw = _fold(query).strip()
-    titles = (anime.title.english, anime.title.romaji, anime.title.native,
-              *anime.title.synonyms)
+    # Official titles only. A synonym is an alias somebody typed into AniList,
+    # and an exact alias is not an exact title: "Demon Slayer" is listed as one
+    # for Onigiri, a 2016 short about a different set of demon slayers, and this
+    # bonus was enough to put it above Demon Slayer: Kimetsu no Yaiba.
+    official = (anime.title.english, anime.title.romaji, anime.title.native)
+    titles = (*official, *(_plain(c) for c in official))
     if any(c and _fold(c).strip() == raw for c in titles):
         return 2
     return int(any(c and _norm(c) == norm_query for c in titles))
@@ -289,7 +316,10 @@ class SearchService:
         return [SearchResult(anime=a) for a in animes]
 
     async def best_match(self, query: str) -> Anime | None:
-        results = await self._smart_search(query, limit=5)
+        # Twenty candidates for one answer: it is the same single request, and
+        # AniList's own first five for "hxh" or "kaguya" leave out the show
+        # nearly everyone means, which no amount of re-ranking can put back.
+        results = await self._smart_search(query, limit=20)
         return results[0] if results else None
 
     async def get(self, anime_id: AnimeId) -> Anime:

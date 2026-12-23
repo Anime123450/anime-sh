@@ -55,6 +55,7 @@ ATTEMPT_OUTCOMES = (
 NO_STREAM_REASONS = (
     "unreleased",  # nothing has aired yet
     "no_match",    # no provider has the show at all
+    "unreachable", # nothing found, and some providers did not answer
     "no_episode",  # providers have the show, none lists this episode
     "no_dub",      # dub requested and no provider has a dub of it
     "exhausted",   # streams/hosts existed, none of them played

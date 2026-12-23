@@ -352,10 +352,25 @@ Covers are cached on disk after the first fetch, so every launch after the first
 paints the whole wall in one frame. `anime cache info` says how much that is,
 and `anime cache clear` takes it back.
 
-Prefer one-shot commands? `anime "Frieren"` searches, takes the best match and
-plays episode 1. `anime play "Frieren" -e 18 --dub -q 1080p` spells it all out.
+### Or just say what you want to watch
 
-Shell tab-completion is one command: `anime --install-completion`.
+```bash
+anime frieren               # carries on from where you left off
+anime one piece 1100        # that episode; e1100 and s2e5 work too
+anime continue              # what you could watch next, and what airs when
+```
+
+No quotes, no flags. If you are four episodes into season 2, `anime attack on
+titan` means season 2, episode 5; finish a season and it opens the next one. When
+there is nothing to play yet it tells you when there will be.
+
+Nothing you do to your library is final. `anime undo` (<kbd>u</kbd> in the app)
+takes back a mark, a clear or a favourite, on AniList too. `anime export` saves
+the whole library as one JSON file, and `anime import` adds one to another
+machine without overwriting anything newer.
+
+`anime --install-completion` teaches your shell the commands and the names of
+your shows.
 
 ---
 
@@ -368,17 +383,20 @@ Shell tab-completion is one command: `anime --install-completion`.
 | ⤒ | <kbd>Home</kbd> / <kbd>End</kbd> | first / last poster on this shelf |
 | ⤓ | <kbd>g</kbd> / <kbd>G</kbd> | first / last shelf |
 | ↹ | <kbd>Tab</kbd> / <kbd>Shift</kbd>+<kbd>Tab</kbd> | next / previous shelf |
-| 🔢 | <kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd> | Continue · Favourites · This Season · Trending |
+| 🔢 | <kbd>1</kbd> … <kbd>5</kbd> | Continue · Airing today · Favourites · This Season · Trending |
 | ▶️ | <kbd>Enter</kbd> | open a show, or play the highlighted episode |
 | 🔎 | <kbd>/</kbd> | search |
 | ↩️ | <kbd>Esc</kbd> | clear the search, or go back |
+| 💜 | <kbd>f</kbd> | add to favourites, or remove |
+| ✅ | <kbd>w</kbd> | on a show: watched, up to this episode |
+| ⏪ | <kbd>u</kbd> | undo the last mark or favourite |
 | 📺 | <kbd>l</kbd> | your AniList list |
 | 🎨 | <kbd>t</kbd> | theme picker |
 | 🧩 | <kbd>p</kbd> | providers — which sources get searched |
 | 🧱 | <kbd>v</kbd> | view — tighter shelves, or episode layout on a show |
 | ⏭️ | <kbd>n</kbd> | next season, on a show |
 | ❓ | <kbd>?</kbd> | every key, any time |
-| 🎛️ | <kbd>Ctrl</kbd>+<kbd>P</kbd> | command palette |
+| 🎛️ | <kbd>Ctrl</kbd>+<kbd>P</kbd> | any show you watch, or anything the app can do, by name |
 | 🚪 | <kbd>q</kbd> | quit |
 
 ---
@@ -445,13 +463,13 @@ account is stored in this project.
 ```bash
 # ▶️  Watch
 anime                          # the TUI
-anime "Frieren"                # search, best match, play episode 1
-anime play "Frieren" -e 18     # a specific episode
-anime play "Frieren" --dub -q 1080p
+anime frieren                  # carry on from where you left off
+anime one piece 1100           # a specific episode, also e1100 or s2e5
+anime play frieren 18 --dub -q 1080p
 anime resume                   # pick up the show you watched most recently
 anime continue                 # what to watch next in every show you have going
 anime sources "Frieren"        # every provider entry that matches
-anime streams "Frieren" -e 1   # every source measured: resolution, English subs, play order
+anime streams frieren 1        # every source measured: resolution, English subs, play order
 anime next "Frieren"           # find and play the sequel
 
 # 🔭  Discover
@@ -468,8 +486,12 @@ anime history
 anime stats                    # what you watched here, plus your tracker's total
 anime wrapped                  # your year, with a shareable SVG card
 anime favorite add "Frieren"
-anime favorite list
-anime unmark "Frieren"         # clear local progress for a show
+anime favorite ls
+anime mark one piece 1100      # watched elsewhere, up to this episode
+anime unmark frieren           # forget your progress in a show
+anime undo                     # take back the last of those
+anime export library.json      # everything of yours, as JSON
+anime import library.json      # add it here, keeping whatever is newer
 
 # 🔗  AniList
 anime auth login               # asks for client id + secret
@@ -481,7 +503,7 @@ anime sync push                # episodes you finished  ->  AniList
 anime sync pull                # AniList  ->  local library
 
 # ⬇️  Downloads
-anime download "Frieren" -e 1-12
+anime download frieren 1-12
 anime downloads                # what is already on disk
 anime prefetch                 # next episode of everything you are watching
 
@@ -548,6 +570,7 @@ the built-in default.
 | 🤔 | **`anime` not recognised right after installing** | The install worked; your shell has a stale `PATH`. See [PATH](#-will-anime-be-on-my-path). |
 | 🎥 | **`doctor` says mpv not found** | Nothing plays without it. `doctor` prints the right command for your package manager, or use `scoop install mpv` / `brew install mpv` / `choco install mpvio`. |
 | 🧊 | **A show will not play** | Plain `anime doctor` now carries a `provider health` line reading what the circuit breaker already learned on previous runs — it names any provider that is open or half-open and how many failures got it there, without touching the network. `anime doctor --streams` goes further and actually plays through each provider from your connection. A dead provider is normal and the fan-out routes past it; `anime providers health` shows the full counts. |
+| 📄 | **Something failed and you want to report it** | `anime doctor` prints where the log is. `ANIME_SH_DEBUG=1 anime …` puts everything on screen as well. |
 | 🔇 | **Dub not playing** | `anime config set playback.audio dub`, or pass `--dub` per run. Not every provider carries one. |
 | 🐍 | **`pipx` or `pip` "not recognised"** | The wrong starting point on a clean machine — both *are* Python packages. Use the one-liner at the top, or scoop/choco. |
 | 🖼️ | **Cover art looks blocky** | `anime doctor` — run on its own, not piped — says which renderer the TUI will use. `unicode blocks` with no complaint beside it means your terminal reported no Sixel or kitty graphics, and that fallback is doing its job. A ✗ saying textual-image *did not record a finished capability probe* means a bitmap was refused rather than drawn: reinstall with `uv tool install --force "anime-sh[tui]"`, and report the line if it survives that. `true bitmap` alongside a blocky poster is a bug worth reporting. `ANIME_SH_NO_GRAPHICS=1` forces the blocks. |

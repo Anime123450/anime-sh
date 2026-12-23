@@ -19,29 +19,27 @@ class SqliteDownloadStore:
         self._db = db
 
     async def add(self, anime_id: AnimeId, episode: float, path: str) -> int:
-        conn = await self._db.connect()
-        cur = await conn.execute(
-            "INSERT INTO downloads (anilist_id, episode, path, status, created_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (anime_id.anilist, episode, path, DownloadStatus.QUEUED.value, _now()),
-        )
-        await conn.commit()
-        return cur.lastrowid
+        async with self._db.transaction() as conn:
+            cur = await conn.execute(
+                "INSERT INTO downloads (anilist_id, episode, path, status, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (anime_id.anilist, episode, path, DownloadStatus.QUEUED.value, _now()),
+            )
+            return cur.lastrowid
 
     async def set_status(
         self, download_id: int, status: DownloadStatus, *, path: str | None = None
     ) -> None:
-        conn = await self._db.connect()
-        if path is not None:
-            await conn.execute(
-                "UPDATE downloads SET status=?, path=? WHERE id=?",
-                (status.value, path, download_id),
-            )
-        else:
-            await conn.execute(
-                "UPDATE downloads SET status=? WHERE id=?", (status.value, download_id)
-            )
-        await conn.commit()
+        async with self._db.transaction() as conn:
+            if path is not None:
+                await conn.execute(
+                    "UPDATE downloads SET status=?, path=? WHERE id=?",
+                    (status.value, path, download_id),
+                )
+            else:
+                await conn.execute(
+                    "UPDATE downloads SET status=? WHERE id=?", (status.value, download_id)
+                )
 
     async def local_episode(self, anime_id: AnimeId, episode: float) -> str | None:
         """The newest finished download of this episode that is still on disk.

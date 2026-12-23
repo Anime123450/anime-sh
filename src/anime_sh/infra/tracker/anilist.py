@@ -230,17 +230,20 @@ class AniListTracker:
         self._viewer_id = viewer["id"]
         return viewer
 
-    async def push(self, progress: WatchProgress, *, total: int | None = None) -> None:
+    async def push(
+        self, progress: WatchProgress, *, total: int | None = None, lower: bool = False
+    ) -> bool:
         """Set the user's AniList progress for one anime to ``progress.episode``.
+        Returns whether anything was written.
 
-        Never moves the entry backwards, and marks it COMPLETED when the
+        Never moves the entry backwards unless ``lower`` says to, and marks it COMPLETED when the
         episode is the known finale; a status the user chose (dropped, paused,
         rewatching, or an already-completed entry) is left alone. Best-effort:
         only whole-numbered episodes with an AniList id are pushed (AniList
         counts integers)."""
         media_id = progress.anime_id.anilist
         if media_id is None:
-            return
+            return False
         if not float(progress.episode).is_integer():
             # Specials and recaps are numbered 5.5, 13.5 and so on — hianime
             # parses them straight off the page — and `int()` turned watching
@@ -248,19 +251,22 @@ class AniListTracker:
             # watched, not a position in the season, and AniList's progress
             # field can only express the latter. Refusing is the honest answer;
             # truncating invents two episodes you did not watch.
-            return
+            return False
         ep = int(progress.episode)
         if ep <= 0:
-            return
+            return False
         existing = (await self._existing_entries()).get(media_id)
-        if existing is not None and ep < existing[1]:
+        if existing is not None and ep < existing[1] and not lower:
             # AniList sets progress to whatever you send, lower included. The
             # episode you just watched is not a statement about how far you are
             # overall, so rewatching episode 3 of a show you finished must not
             # report you as three episodes in. Equal is not backwards: pushing
             # the finale again is how a list stuck at CURRENT gets corrected.
-            return
-        status = _status_for(ep, total, existing[0] if existing else None)
+            return False
+        current = existing[0] if existing else None
+        if lower and current == "COMPLETED":
+            current = None  # five episodes in is not a finished show
+        status = _status_for(ep, total, current)
         await self._query(
             _SAVE_M,
             {"mediaId": media_id, "progress": ep, "status": status},
@@ -269,6 +275,7 @@ class AniListTracker:
         # as long as the process, and during playback that is many episodes.
         if self._entries is not None:
             self._entries[media_id] = (status, ep)
+        return True
 
     async def _existing_entries(self) -> dict[int, tuple[str, int]]:
         """``{media id: (status, progress)}`` for the user, fetched once.

@@ -10,31 +10,7 @@ from datetime import datetime, timedelta, timezone
 from rich.cells import cell_len, set_cell_size
 
 from ..domain.models import Anime, Format, WatchProgress
-
-# How long past its air time an episode still reads as "airing now" — wide
-# enough for a broadcast slot or a feature-length special. Beyond it, a date in
-# the past is a cached schedule nobody has refreshed rather than a live
-# broadcast, and "airing now" was said exactly as confidently three weeks late
-# as three minutes early.
-# ponytail: one flat window; per-format runtimes if it ever needs to be tighter.
-_AIRING_GRACE_S = 3 * 3600
-
-
-def countdown(target: datetime, now: datetime | None = None) -> str:
-    """Human "in 5d 3h" until ``target``. Past/near targets read naturally."""
-    now = now or datetime.now(timezone.utc)
-    secs = int((target - now).total_seconds())
-    if secs <= 0:
-        return "airing now" if -secs <= _AIRING_GRACE_S else "aired"
-    d, rem = divmod(secs, 86400)
-    h, rem = divmod(rem, 3600)
-    m = rem // 60
-    if d:
-        return f"in {d}d {h}h"
-    if h:
-        return f"in {h}h {m}m"
-    return f"in {m}m"
-
+from ..domain.timing import countdown
 
 def next_episode_line(anime: Anime, now: datetime | None = None) -> str | None:
     """"Ep 3 in 5d 3h" for a currently-airing show, else None."""
@@ -147,10 +123,9 @@ def score_badge(score: int | None) -> str | None:
 
 def meta_line(anime: Anime) -> str:
     """The compact facts line: format · status · eps · year · studio · score."""
-    status = anime.status.value.replace("_", " ").title()
     bits = [
-        anime.format.value,
-        status,
+        anime.format.label,
+        anime.status.label,
         f"{anime.episode_count} eps" if anime.episode_count else None,
         str(anime.year) if anime.year else None,
         anime.studio,
@@ -355,7 +330,7 @@ def search_caption(anime: Anime, width: int = CARD_WIDTH) -> str:
     episodes already says it is a series — and a one-episode release does not
     repeat "1 ep" next to MOVIE.
     """
-    fmt = None if anime.format is Format.UNKNOWN else anime.format.value
+    fmt = None if anime.format is Format.UNKNOWN else anime.format.label
     year = str(anime.year) if anime.year else None
     eps = anime.episode_count
     eps_s = None

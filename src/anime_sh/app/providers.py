@@ -75,6 +75,10 @@ class ProviderManager:
         self.episodes_timeout_s = episodes_timeout_s
         self._health = health_store
         self._breaker = breaker or CircuitBreaker()
+        #: Providers that did not answer when last asked for a show. Not having
+        #: a show and not being reachable are different facts, and only one of
+        #: them is worth trying again in a minute.
+        self.unreachable: set[str] = set()
 
     def _order_key(self, provider: Provider) -> tuple[int, int]:
         """Base ordering: preferred rank first, then -priority. Providers not in
@@ -417,15 +421,19 @@ class ProviderManager:
         try:
             async with asyncio.timeout(self._match_timeout):
                 ref = await self._best_ref(provider, anime, audio)
+            self.unreachable.discard(provider.name)
             return ref, "ok"
         except TimeoutError as e:
             log.debug("provider %s match timed out: %s", provider.name, e)
+            self.unreachable.add(provider.name)
             return None, "timeout"
         except ProviderError as e:
             log.debug("provider %s match failed: %s", provider.name, e)
+            self.unreachable.add(provider.name)
             return None, "error"
         except Exception as e:  # a plugin bug must never crash a search
             log.warning("provider %s match crashed: %s", provider.name, e)
+            self.unreachable.add(provider.name)
             return None, "error"
 
     # -- guards (no-health path) -------------------------------------------- #

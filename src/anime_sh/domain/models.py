@@ -11,6 +11,7 @@ lookup instead of fuzzy title matching.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from enum import Enum
@@ -30,6 +31,13 @@ class Format(str, Enum):
     MUSIC = "MUSIC"
     UNKNOWN = "UNKNOWN"
 
+    @property
+    def label(self) -> str:
+        """For people: "Movie", "TV short". The value is AniList's own spelling."""
+        if self in (Format.TV, Format.OVA, Format.ONA):
+            return self.value
+        return "TV short" if self is Format.TV_SHORT else self.value.capitalize()
+
 
 class Status(str, Enum):
     FINISHED = "FINISHED"
@@ -38,6 +46,15 @@ class Status(str, Enum):
     CANCELLED = "CANCELLED"
     HIATUS = "HIATUS"
     UNKNOWN = "UNKNOWN"
+
+    @property
+    def label(self) -> str:
+        """For people: "Airing", "Not out yet"."""
+        return {
+            Status.RELEASING: "Airing",
+            Status.NOT_YET_RELEASED: "Not out yet",
+            Status.HIATUS: "On hiatus",
+        }.get(self, self.value.capitalize())
 
 
 class Season(str, Enum):
@@ -340,7 +357,9 @@ class WatchProgress:
         correctly for its own rows; the CLI did not, and the two disagreed about
         the same database.
         """
-        return self.episode if self.resumable else self.episode + 1
+        # floor, because 5.5 is a recap between 5 and 6: after it comes 6, and
+        # there is no episode 6.5 for "one more" to find.
+        return self.episode if self.resumable else float(math.floor(self.episode) + 1)
 
 
 @dataclass(frozen=True, slots=True)
@@ -376,6 +395,17 @@ class SearchResult:
 class ResumeItem:
     anime: Anime
     progress: WatchProgress
+
+
+@dataclass(frozen=True, slots=True)
+class Undone:
+    """A change to the library that `undo` has just put back."""
+
+    label: str
+    anime_id: AnimeId
+    #: Where the tracker stood before the change, if the change was sent there
+    #: too. 0 when the show was not on it.
+    tracker_progress: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

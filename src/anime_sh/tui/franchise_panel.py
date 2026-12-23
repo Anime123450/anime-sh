@@ -115,7 +115,7 @@ class FranchiseItem(ListItem):
         # 5. Badges: format · year · eps
         parts = []
         if e.anime.format:
-            parts.append(e.anime.format.name.replace("_", " "))
+            parts.append(e.anime.format.label)
         if e.anime.year:
             parts.append(str(e.anime.year))
         elif e.anime.start_date:

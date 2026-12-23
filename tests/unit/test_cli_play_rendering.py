@@ -19,7 +19,7 @@ from anime_sh.config import Config
 from anime_sh.domain.errors import NoDubAvailable, NoStreamsFound, PlaybackAttempt
 from anime_sh.domain.events import PlaybackEvent
 
-from .fakes import make_anime
+from .fakes import NothingWatched, make_anime
 
 runner = CliRunner()
 
@@ -47,6 +47,7 @@ def _container(play):
 
     return SimpleNamespace(
         search=_Search(),
+        library_service=NothingWatched(),
         playback=_Playback(),
         download=SimpleNamespace(local_path=lambda a, e: None),
         aclose=aclose,

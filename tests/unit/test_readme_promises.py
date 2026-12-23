@@ -13,34 +13,42 @@ import pathlib
 import re
 
 import pytest
-from typer.testing import CliRunner
+import typer.main
 
-from anime_sh.cli.main import app
+from anime_sh.cli.main import _command_suggestion, app
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 README = (ROOT / "README.md").read_text(encoding="utf-8")
 
 
-def _documented_commands() -> set[str]:
-    """Every `anime <thing>` the README shows at the start of a line."""
-    found = set(re.findall(r"^anime ([a-z][a-z-]*)", README, re.MULTILINE))
-    # Options, not commands.
-    return {c for c in found if not c.startswith("-")}
+def _examples() -> set[tuple[str, ...]]:
+    """The words of every `anime …` line the README shows, up to any option."""
+    lines = re.findall(r"^anime ([a-z][^#\n]*)", README, re.MULTILINE)
+    return {tuple(re.split(r"\s-", line)[0].split()) for line in lines}
+
+
+_COMMANDS = typer.main.get_command(app).commands
 
 
 def test_the_readme_shows_commands():
     """A guard on the guard: if the extraction stops matching, every assertion
     below passes vacuously."""
-    commands = _documented_commands()
+    commands = {words[0] for words in _examples()} & set(_COMMANDS)
     assert len(commands) > 15, f"only found {commands} — the extraction broke"
 
 
-@pytest.mark.parametrize("command", sorted(_documented_commands()))
-def test_every_command_the_readme_shows_exists(command):
-    result = CliRunner().invoke(app, [command, "--help"])
-    assert result.exit_code == 0, (
-        f"README documents `anime {command}`, which the CLI does not have"
-    )
+@pytest.mark.parametrize("words", sorted(_examples()), ids=" ".join)
+def test_every_example_in_the_readme_does_what_it_says(words):
+    first, *rest = words
+    if first in _COMMANDS:
+        # Down to the subcommand. Checking only the first word let the README
+        # document `anime favorite list` for months; it is `ls`.
+        group = getattr(_COMMANDS[first], "commands", None)
+        if group:
+            assert rest[0] in group, f"README documents `anime {' '.join(words)}`"
+        return
+    # Not a command, so it has to be read as a show and not refused as a typo.
+    assert _command_suggestion(first, set(_COMMANDS), rest) is None, " ".join(words)
 
 
 def test_local_links_point_at_files_that_exist():

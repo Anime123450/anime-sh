@@ -42,7 +42,7 @@ def test_meta_line_includes_studio_and_score():
     a = _anime(format=Format.TV, status=Status.RELEASING, episode_count=12,
                year=2026, studio="MADHOUSE", average_score=82)
     line = meta_line(a)
-    assert "TV" in line and "Releasing" in line and "12 eps" in line
+    assert "TV" in line and "Airing" in line and "12 eps" in line
     assert "2026" in line and "MADHOUSE" in line and "82%" in line
 
 

@@ -21,7 +21,7 @@ from dataclasses import dataclass
 
 from ..config import Config, load_config
 from ..config.loader import config_path
-from ..config.paths import cache_db_path, user_db_path
+from ..config.paths import cache_db_path, log_path, user_db_path
 from ..domain.errors import NoStreamsFound
 from ..infra import registry
 from ..infra.players.mpv import resolve_binary
@@ -441,6 +441,8 @@ def run_doctor(check_streams: bool = False) -> int:
     for c in stream_checks:
         print(f"  [{'OK  ' if c.ok else 'DEAD'}] {c.name}: {c.detail}", file=sys.stderr)
 
+    if log_path().exists():
+        print(f"\n  Log, for a bug report: {log_path()}", file=sys.stderr)
     print(file=sys.stderr)
     if stream_checks:
         # A dead provider is the normal operating state, not a broken install —

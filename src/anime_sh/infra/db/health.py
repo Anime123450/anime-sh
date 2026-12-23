@@ -37,23 +37,22 @@ class SqliteHealthStore:
         return _to_health(row) if row else None
 
     async def save(self, health: ProviderHealth) -> None:
-        conn = await self._db.connect()
-        await conn.execute(
-            "INSERT INTO provider_health "
-            "(provider, state, consecutive_failures, opened_at) "
-            "VALUES (?, ?, ?, ?) "
-            "ON CONFLICT(provider) DO UPDATE SET "
-            "state=excluded.state, "
-            "consecutive_failures=excluded.consecutive_failures, "
-            "opened_at=excluded.opened_at",
-            (
-                health.provider,
-                health.state.value,
-                health.consecutive_failures,
-                health.opened_at.isoformat() if health.opened_at else None,
-            ),
-        )
-        await conn.commit()
+        async with self._db.transaction() as conn:
+            await conn.execute(
+                "INSERT INTO provider_health "
+                "(provider, state, consecutive_failures, opened_at) "
+                "VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(provider) DO UPDATE SET "
+                "state=excluded.state, "
+                "consecutive_failures=excluded.consecutive_failures, "
+                "opened_at=excluded.opened_at",
+                (
+                    health.provider,
+                    health.state.value,
+                    health.consecutive_failures,
+                    health.opened_at.isoformat() if health.opened_at else None,
+                ),
+            )
 
     async def all(self) -> list[ProviderHealth]:
         conn = await self._db.connect()

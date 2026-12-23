@@ -136,29 +136,37 @@ def _cells(markup: str) -> int:
 
 
 class HomeScreen(Screen):
+    #: Nothing has the keyboard until a shelf arrives to take it. Left to itself
+    #: Textual gives it to the first thing that accepts it, the hidden search
+    #: box, and until something loaded every key vanished into that. With no
+    #: connection nothing ever loaded, and `q` did not quit.
+    AUTO_FOCUS = ""
+
     BINDINGS = [
         # Escape is bound app-wide to "go back", which on the base screen has
         # nothing to pop and so did nothing at all — leaving no way out of a
         # search except selecting the box and deleting it by hand.
-        Binding("escape", "clear_search", "Clear search", show=False),
+        Binding("escape", "clear_search", show=False),
         # Tab is documented — in the README and on the `?` sheet — as "next
         # shelf", and Textual's default focus chain does not do that. Left to
         # itself it walks every focusable widget, which here includes `#body`:
         # a scroll container that takes focus, shows no cursor, and turns the
         # arrow keys into panel scrolling.
-        Binding("tab", "next_section", "Next shelf", show=False),
-        Binding("shift+tab", "previous_section", "Previous shelf", show=False),
+        Binding("tab", "next_section", show=False),
+        Binding("shift+tab", "previous_section", show=False),
         # `v` for view, matching the detail screen's `v`. Same idea on both —
         # "change how this screen is laid out" — so it is one key to learn
         # rather than two, and it means something on whichever screen you are.
-        Binding("v", "cycle_density", "Density"),
-        Binding("g", "first_section", "First shelf", show=False),
-        Binding("G", "last_section", "Last shelf", show=False),
-        Binding("1", "jump('#continue')", "Continue", show=False),
-        Binding("2", "jump('#airing')", "Airing today", show=False),
-        Binding("3", "jump('#favorites')", "Favourites", show=False),
-        Binding("4", "jump('#seasonal')", "This season", show=False),
-        Binding("5", "jump('#trending')", "Trending", show=False),
+        Binding("v", "cycle_density", "Denser or roomier shelves"),
+        Binding("f", "favorite", "Add to favourites, or remove"),
+        Binding("r", "reload", "Reload this page"),
+        Binding("g", "first_section", show=False),
+        Binding("G", "last_section", show=False),
+        Binding("1", "jump('#continue')", "Go to Continue watching", show=False),
+        Binding("2", "jump('#airing')", "Go to Airing today", show=False),
+        Binding("3", "jump('#favorites')", "Go to Favourites", show=False),
+        Binding("4", "jump('#seasonal')", "Go to This season", show=False),
+        Binding("5", "jump('#trending')", "Go to Trending", show=False),
     ]
 
     #: A poster's width in the hero, by band. The hero's art is the one image on
@@ -251,20 +259,26 @@ class HomeScreen(Screen):
         #: live here.
         self._progress: dict = {}
         self._hero_id: int | None = None
+        self._hero_anime = None
         #: Label text by heading id: (base, count) — kept so the label can show
         #: the cursor's position ("3/20") without re-deriving what it counts.
         self._labels: dict[str, tuple[str, int]] = {}
         self._unavailable: set[str] = set()
         self._focus_claimed: str | None = None
+        #: Which card the cursor was put on there. Anywhere else, someone moved it.
+        self._claimed_index = 0
+        #: The shelves from top to bottom.
+        self._order = SECTIONS
+        #: Nothing on the go, which includes everyone's first look.
+        self._new_here = False
         self.query_one("#search", Input).display = False
         self._toggle_results(False)
         self._size_hero()
         self._paint_shell()
-        self._load_continue()
-        self._load_favorites()
-        self._load_airing()
-        self._load_seasonal()
-        self._load_trending()
+        self.action_reload()
+        # Only if it takes long enough to wonder: a returning user's shelves come
+        # from disk, and a word that flashes past is worse than none.
+        self.set_timer(0.6, self._say_where_things_stand)
         # If AniList is linked, pull remote progress so Continue Watching
         # reflects what you watched on another device (phone, web).
         self._auto_sync()
@@ -633,6 +647,7 @@ class HomeScreen(Screen):
             return
         anime = card.anime
         self._hero_id = anime.id.anilist
+        self._hero_anime = anime
         markup = preview_render(
             anime, self._hero_text_width(),
             resume_episode=card.resume_episode,
@@ -956,8 +971,10 @@ class HomeScreen(Screen):
         for card in self.query(PosterCard):
             if card.anime.id.anilist == anilist:
                 card.set_cover(data)
-        if self._hero_id == anilist and (card := self._current_card()) is not None:
-            self._paint_hero_art(card.anime)
+        # Not the card under the cursor: during a search there is none, and the
+        # panel is describing the first result.
+        if self._hero_id == anilist and self._hero_anime is not None:
+            self._paint_hero_art(self._hero_anime)
 
     # ------------------------------------------------------------------ #
     # navigation
@@ -970,7 +987,7 @@ class HomeScreen(Screen):
         the screen with no cursor anywhere and no way to tell why.
         """
         out = []
-        for sec in (*SECTIONS, _RESULTS_SECTION):
+        for sec in (*self._order, _RESULTS_SECTION):
             with contextlib.suppress(Exception):
                 shelf = self.query_one(sec.list_id, Shelf)
                 if shelf.display and shelf.cards:
@@ -1066,10 +1083,11 @@ class HomeScreen(Screen):
             focused = self.app.focused
             untouched = (isinstance(focused, Shelf)
                          and focused.id == self._focus_claimed
-                         and focused.index == 0)
+                         and focused.index == self._claimed_index)
             if not untouched or shelves[0] is focused:
                 return
         self._focus_claimed = shelves[0].id
+        self._claimed_index = shelves[0].index
         shelves[0].focus(scroll_visible=False)
         # After the refresh, not now: focus lands before Textual has laid the
         # cards out, so the hero would be drawn from a shelf that does not yet
@@ -1098,17 +1116,20 @@ class HomeScreen(Screen):
     def _paint_shell(self) -> None:
         # The bars' width, now that `_centre_page` gives them the page margins.
         width = (self.size.width or 100) - 5 - getattr(self, "_page_rest", 0)
+        card = self._current_card()
         with contextlib.suppress(Exception):
             self.query_one("#topbar", TopBar).render_bar(
                 self._section_label(), width,
-                hint="esc close   ? help" if self._searching() else "",
+                hint=("esc close   ? help" if self._searching() else
+                      "↵ opens a show, ↵ again plays it   / search   ? help"
+                      if self._new_here and card is not None and width >= 100 else ""),
             )
         # What the card under the cursor can do, named in the words the key
         # press deserves. The bar's whole reason for existing is that the one
         # row guaranteed to be visible should describe the selection rather than
         # list the same six global commands on every screen.
         contextual: list[tuple[str, str]] = []
-        if (card := self._current_card()) is not None:
+        if card is not None:
             contextual.append(
                 ("↵", "resume" if card.resume_episode is not None else "open")
             )
@@ -1118,7 +1139,12 @@ class HomeScreen(Screen):
             # clue that the home screen is still there behind the results.
             contextual.append(("esc", "back"))
         else:
-            contextual.append(("l", "my list"))
+            if card is not None:
+                contextual.append(("f", "favourite"))
+            # Only once AniList is linked. Before that the key has nothing to
+            # open, and a newcomer's first row of keys had one that only errs.
+            if self.app.services.tracker is not None:
+                contextual.append(("l", "my list"))
         with contextlib.suppress(Exception):
             # `zoom=False`: there is nothing left to expand. A shelf scrolls and
             # holds every card it was given, so the key that used to unfold a
@@ -1223,7 +1249,7 @@ class HomeScreen(Screen):
         if head and shelf.cards:
             self._paint_label(head, shelf.index + 1)
 
-    def _mark_section_unavailable(self, sec: Section) -> None:
+    def _mark_section_unavailable(self, sec: Section, error: str = "") -> None:
         """Say a shelf could not be loaded, instead of leaving it blank.
 
         The failure was already announced — once, in a toast, which is gone by
@@ -1234,14 +1260,18 @@ class HomeScreen(Screen):
         Learned the day AniList disabled its own public API: two shelves went
         silently empty and the app looked broken rather than blocked.
         """
+        if error and sec.head_id not in self._unavailable:  # said once, not per retry
+            self.notify(error, severity="warning")
         self._unavailable.add(sec.head_id)
         with contextlib.suppress(Exception):
             head = self.query_one(sec.head_id, Label)
             head.update(
                 f"[b]{spaced(sec.label)}[/b]   [$warning]unavailable[/$warning]"
+                "   [dim]r tries again[/dim]"
             )
             head.display = not self._searching()
             self.query_one(sec.list_id).display = False
+        self._say_where_things_stand()
 
     def _clear_section_unavailable(self, sec: Section) -> None:
         self._unavailable.discard(sec.head_id)
@@ -1283,6 +1313,8 @@ class HomeScreen(Screen):
 
     async def _continue_worker(self) -> None:
         items = await self.app.services.library.continue_watching(limit=20)
+        if not items:
+            self._lead_with_discovery()
         # First paint from the cached rows — a local DB read, so it is instant.
         # This is what stops Continue Watching sitting blank on launch while a
         # dozen metadata fetches run.
@@ -1293,6 +1325,26 @@ class HomeScreen(Screen):
         if items:
             fresh = await self._fresh_airing(items)
             await self._render_continue(items, fresh)
+
+    def _lead_with_discovery(self) -> None:
+        """Arrange the page for someone with nothing on the go.
+
+        Airing today comes second for people who follow a season. With nothing
+        above it, it came first: a row of unknown names in order of air time, and
+        the first show anime-sh presented to a newcomer was a three-minute
+        children's short. Shows you like, then shows people have heard of.
+        """
+        self._new_here = True
+        first, airing, favorites, seasonal, trending = SECTIONS
+        self._order = (first, favorites, trending, seasonal, airing)
+        body, above = self.query_one("#body"), self.query_one(first.list_id)
+        for sec in self._order[1:]:
+            for selector in (sec.head_id, sec.list_id):
+                widget = self.query_one(selector)
+                body.move_child(widget, after=above)
+                above = widget
+        self._paint_shell()
+        self._adopt_focus()
 
     async def _render_continue(self, items, fresh: dict) -> None:
         now = datetime.now(timezone.utc)
@@ -1476,6 +1528,8 @@ class HomeScreen(Screen):
                 shelf.index = upcoming
                 shelf.cards[upcoming].selected = True
                 shelf.scroll_to_widget(shelf.cards[upcoming], animate=False)
+                if self._focus_claimed == shelf.id:
+                    self._claimed_index = upcoming  # moved by us, not by them
 
     @work(exclusive=True, group="seasonal")
     @guarded("Couldn't load this season")
@@ -1485,8 +1539,7 @@ class HomeScreen(Screen):
         try:
             animes = await self.app.services.metadata.seasonal(season, year)
         except Exception as e:
-            self.notify(f"Couldn't load this season: {e}", severity="warning")
-            self._mark_section_unavailable(sec)
+            self._mark_section_unavailable(sec, f"Couldn't load this season: {e}")
             return
         self._clear_section_unavailable(sec)
         # Soonest-airing first, so the next release to drop leads the shelf.
@@ -1504,15 +1557,17 @@ class HomeScreen(Screen):
         try:
             animes = await self.app.services.metadata.trending(limit=20)
         except Exception as e:
-            self.notify(f"Couldn't load trending: {e}", severity="warning")
-            self._mark_section_unavailable(sec)
+            self._mark_section_unavailable(sec, f"Couldn't load trending: {e}")
             return
         self._clear_section_unavailable(sec)
         built = [(a, card_caption(a), None, 0.0) for a in animes]
         await self._fill_shelf(sec, built)
 
     def _tick_countdowns(self) -> None:
-        """Re-cut the captions that contain a clock. No network."""
+        """Re-cut the captions that contain a clock, and try whatever failed to
+        load again: a laptop that has just woken up should not need telling."""
+        if self._unavailable:
+            self.action_reload()
         now = datetime.now(timezone.utc)
         for card in self.query(PosterCard):
             if card.anime.is_airing and card.parent is not None \
@@ -1571,6 +1626,12 @@ class HomeScreen(Screen):
         self._toggle_results(True)
         await self._fill_shelf(_RESULTS_SECTION, built)
         self._show_no_matches(None if results else query)
+        if results:
+            # The keyboard stays in the box, so nothing else would move the panel
+            # off the show it described before. It went on showing that one, in
+            # full, above results for something else.
+            shelf = self.query_one("#results", Shelf)
+            self._paint_hero(shelf.cards[min(shelf.index, len(shelf.cards) - 1)])
         # No focus change here. Results land a debounce after you stop typing,
         # which is often mid-title; taking the keyboard then sent the rest of
         # the title to the results shelf. Enter or down moves you there.
@@ -1664,6 +1725,34 @@ class HomeScreen(Screen):
     # ------------------------------------------------------------------ #
     # lifecycle
     # ------------------------------------------------------------------ #
+    def action_reload(self) -> None:
+        self.library_changed()
+        self._load_airing()
+        self._load_seasonal()
+        self._load_trending()
+
+    def _say_where_things_stand(self) -> None:
+        """Use the panel for a word on what is happening, while there is no show
+        to describe in it."""
+        if self._hero_id is not None or self._searching():
+            return
+        title, hint = (
+            ("Can't reach AniList", "Check your connection. r tries again now; "
+                                    "otherwise it will in a minute.")
+            if self._unavailable else ("Loading…", "Asking AniList what's on.")
+        )
+        with contextlib.suppress(Exception):
+            self.query_one("#hero-text", Static).update(
+                empty_state(title, hint, self._hero_text_width()))
+
+    def library_changed(self) -> None:
+        self._load_continue()
+        self._load_favorites()
+
+    def action_favorite(self) -> None:
+        if (card := self._current_card()) is not None:
+            self.app.toggle_favorite(card.anime)
+
     def on_screen_suspend(self) -> None:
         # A screen (detail, sources, …) was pushed over Home.
         self._was_suspended = True
@@ -1676,5 +1765,4 @@ class HomeScreen(Screen):
         # already did) — that double-load churned the exclusive workers.
         if getattr(self, "_was_suspended", False):
             self._was_suspended = False
-            self._load_continue()
-            self._load_favorites()
+            self.library_changed()

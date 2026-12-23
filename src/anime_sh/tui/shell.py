@@ -98,7 +98,9 @@ class TopBar(Static):
         pad = max(1, width - left_cells - mid_cells - len(tail) - 4)
         self.update(f"{pill.format(self._BRAND)}  {mid}{' ' * pad}{right}  ")
 
-_KEY_NAMES = {"↵": "enter", "esc": "escape", "?": "question_mark", ",": "comma"}
+#: How a key is written, where that differs from Textual's name for it.
+KEY_LABELS = {"enter": "↵", "escape": "esc", "question_mark": "?", "comma": ","}
+_KEY_NAMES = {label: name for name, label in KEY_LABELS.items()}
 
 
 def clickable(markup: str, action: str) -> str:

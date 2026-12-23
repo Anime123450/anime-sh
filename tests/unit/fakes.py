@@ -156,10 +156,14 @@ class FakeLibrary:
     async def save_progress(self, progress: WatchProgress) -> None:
         self.saved.append(progress)
 
-    async def delete_progress(self, anime_id: AnimeId) -> int:
-        before = len(self.saved)
-        self.saved = [p for p in self.saved if p.anime_id.anilist != anime_id.anilist]
-        return before - len(self.saved)
+    async def edit(self, anime_id, label, *, save=(), clear=False, favorite=None,
+                   tracker_progress=None) -> int:
+        self.saved += save
+        if favorite is not None:
+            self.favorites.pop(anime_id.anilist, None)
+        if favorite:
+            self.favorites[anime_id.anilist] = None
+        return len(save)
 
     async def all_progress(self, anime_id: AnimeId) -> list[WatchProgress]:
         return [p for p in ([self._progress] if self._progress else []) + self.saved]
@@ -182,12 +186,6 @@ class FakeLibrary:
     async def list_history(self, *, limit: int = 50):
         return []
 
-    async def add_favorite(self, anime_id, *, note=None) -> None:
-        self.favorites[anime_id.anilist] = note
-
-    async def remove_favorite(self, anime_id) -> None:
-        self.favorites.pop(anime_id.anilist, None)
-
     async def is_favorite(self, anime_id) -> bool:
         return anime_id.anilist in self.favorites
 
@@ -203,3 +201,13 @@ def resume_at(seconds: int, episode: float = 18.0) -> WatchProgress:
         duration_s=1400,
         updated_at=datetime.now(timezone.utc),
     )
+
+
+class NothingWatched:
+    """A library service for a machine nothing has been watched on."""
+
+    async def continue_watching(self, *, limit: int = 20):
+        return []
+
+    async def progress_for(self, anime_id):
+        return []

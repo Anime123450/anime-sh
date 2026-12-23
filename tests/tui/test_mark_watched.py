@@ -76,7 +76,7 @@ async def test_a_marks_refresh_does_not_cancel_a_mark_write():
         await wait_for_workers(app)
         await pilot.pause()
         assert lib.cancelled == 0 and lib.finished == 1
-        assert "Marked up to Episode 3 as watched" in _messages(app)
+        assert "Marked up to Episode 3 as watched · u undoes it" in _messages(app)
 
 
 async def test_two_quick_marks_both_land():

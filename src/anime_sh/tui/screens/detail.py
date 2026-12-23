@@ -44,7 +44,6 @@ from ..guard import guarded
 from ..rows import _lit
 from ..shell import ActionBar, TopBar, spaced
 from ..widgets import EpisodeGrid, EpisodeItem
-from .confirm import ConfirmScreen
 from .sources import SourceChoice, SourcesScreen
 
 log = logging.getLogger(__name__)
@@ -121,22 +120,23 @@ class DetailScreen(Screen):
     # sideways movement.
     BINDINGS = [
         ("escape", "app.pop_screen", "Back"),
-        ("n", "next_season", "Next season"),
-        ("o", "watch_order", "Seasons & related"),
+        ("n", "next_season", "Open the next season"),
+        ("o", "watch_order", "Everything related: seasons, films, side stories"),
         # Choosing a source is something you do on purpose, from here, rather than
         # a page every show has to pass through on the way in. Playback fans out
         # across the providers on its own until you pin one.
-        ("s", "pick_source", "Source"),
-        ("w", "mark_watched", "Mark watched"),
-        Binding("tab", "toggle_focus", "Switch list", show=False),
-        Binding("j", "grid_down", "Down", show=False),
-        Binding("k", "grid_up", "Up", show=False),
-        Binding("right", "grid_next", "Next episode", show=False),
-        Binding("left", "grid_prev", "Previous episode", show=False),
+        ("s", "pick_source", "Pick the source yourself"),
+        ("w", "mark_watched", "Mark watched, up to this episode"),
+        ("f", "favorite", "Add to favourites, or remove"),
+        Binding("tab", "toggle_focus", show=False),
+        Binding("j", "grid_down", show=False),
+        Binding("k", "grid_up", show=False),
+        Binding("right", "grid_next", show=False),
+        Binding("left", "grid_prev", show=False),
         # `v` for view, not `g`: `g` is "first row" app-wide, and quietly
         # stealing a key on one screen is worse than picking a duller letter —
         # the same reason `h`/`l` are left alone above.
-        ("v", "cycle_layout", "Layout"),
+        ("v", "cycle_layout", "Change how episodes are laid out"),
     ]
 
     def _move_episode(self, delta: int) -> None:
@@ -208,6 +208,7 @@ class DetailScreen(Screen):
         self.source = source  # a chosen SourceOption, or None to fan out
         self.audio = audio  # local fallback; None means app playback preference
         self._numbers: list[float] = []
+        self._favorite = False
         self._available: set[float] | None = None
         #: The episode a play worker is resolving/playing right now (TUI-07).
         self._playing: float | None = None
@@ -508,6 +509,7 @@ class DetailScreen(Screen):
                 width, zoom=False,
                 contextual=(("↵", "play"), ("esc", "back"),
                             ("s", "source"), ("w", "mark watched"),
+                            ("f", "unfavourite" if self._favorite else "favourite"),
                             ("n", "next season"),
                             ("o", "order"), ("v", "layout")))
 
@@ -639,7 +641,7 @@ class DetailScreen(Screen):
         self._avail_state = "checking"
         self._refresh_subtitle(None)
         await self._load_marks()
-        count = self.anime.episode_count or 0
+        count = self._known_episodes()
         await self._render_episodes([float(n) for n in range(1, count + 1)] or [1.0])
 
         fresh = await self._fresh_metadata()
@@ -658,7 +660,7 @@ class DetailScreen(Screen):
             self._avail_state = "unreleased"
             available = []
         planned = self.anime.episode_count or 0
-        numbers = sorted({float(n) for n in range(1, planned + 1)}
+        numbers = sorted({float(n) for n in range(1, self._known_episodes() + 1)}
                          | set(available or []) | self._upcoming_numbers(planned))
         await self._render_episodes(
             numbers or [1.0],
@@ -671,6 +673,12 @@ class DetailScreen(Screen):
                 "Enter still tries; s picks a source.",
                 severity="warning", timeout=8,
             )
+
+    def _known_episodes(self) -> int:
+        """How many episodes there are, as far as AniList can say: the total, or
+        while that is unannounced, how many have aired. Without the second a show
+        nine episodes in was listed as having one, until a source had answered."""
+        return self.anime.episode_count or self.anime.aired_through() or 0
 
     def _upcoming_numbers(self, planned: int) -> set[float]:
         """Episodes still to air that belong on the list.
@@ -735,8 +743,10 @@ class DetailScreen(Screen):
                     self._watched_through = max(self._watched_through, p.episode)
                 elif p.position_s > 0 and p.duration_s > 0:
                     self._partial[p.episode] = round(p.fraction * 100)
+            self._favorite = await self.app.services.library.is_favorite(self.anime.id)
         except Exception:
             pass  # marks are decoration; never block the episode list
+        self._paint_shell()
         self._partial = {
             e: pct for e, pct in self._partial.items() if e > self._watched_through
         }
@@ -1036,20 +1046,7 @@ class DetailScreen(Screen):
             highlighted = fp_lv.highlighted_child
             if not isinstance(highlighted, FranchiseItem):
                 return
-            entry = highlighted.entry
-            title = entry.anime.title.preferred
-
-            def on_confirm_fr(confirmed: bool) -> None:
-                if confirmed:
-                    self._mark_franchise_entry(entry.anime)
-
-            self.app.push_screen(
-                ConfirmScreen(
-                    f"Mark all of [b]{title}[/] as watched elsewhere?",
-                    title="Mark Watched",
-                ),
-                on_confirm_fr,
-            )
+            self._mark_franchise_entry(highlighted.entry.anime)
             return
 
         try:
@@ -1070,17 +1067,15 @@ class DetailScreen(Screen):
         else:
             return
 
-        def on_confirm_ep(confirmed: bool) -> None:
-            if confirmed:
-                self._mark_episodes_up_to(num)
+        # No "are you sure?": a question on every mark is a price paid each time
+        # for a mistake made once in a while, and `u` takes the mistake back.
+        self._mark_episodes_up_to(num)
 
-        self.app.push_screen(
-            ConfirmScreen(
-                f"Mark up to Episode {num:g} as watched?",
-                title="Mark Watched",
-            ),
-            on_confirm_ep,
-        )
+    def action_favorite(self) -> None:
+        self.app.toggle_favorite(self.anime)
+
+    def library_changed(self) -> None:
+        self.refresh_marks()
 
     def _mark_franchise_entry(self, anime: Anime) -> None:
         self._mark_franchise_entry_worker(anime)
@@ -1105,7 +1100,7 @@ class DetailScreen(Screen):
             self.notify(f"Nothing was saved: {name} has no episodes to mark.",
                         severity="warning")
             return
-        self.notify(f"Marked {name} as watched")
+        self.notify(f"Marked {name} as watched · u undoes it")
         try:
             self._load_franchise()
             if anime.id == self.anime.id:
@@ -1139,7 +1134,7 @@ class DetailScreen(Screen):
             self.notify(f"Nothing was saved: Episode {num:g} couldn't be marked.",
                         severity="warning")
             return
-        self.notify(f"Marked up to Episode {num:g} as watched")
+        self.notify(f"Marked up to Episode {num:g} as watched · u undoes it")
         try:
             await self._load_marks()
             self._refresh_header()

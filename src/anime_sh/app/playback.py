@@ -1117,6 +1117,16 @@ class PlaybackService:
         if not walk.matched and not tried_local:
             if dub:
                 return NoDubAvailable(f"no English dub of {title!r} found", attempts=attempts)
+            # "No provider has it" is a claim about every provider, so it may only
+            # be made when every provider answered. A dropped connection used to
+            # be reported as Attack on Titan not existing anywhere.
+            silent = sorted(getattr(self._providers, "unreachable", ()))
+            if silent:
+                return NoStreamsFound(
+                    f"couldn't find {title!r}: {', '.join(silent)} did not answer. "
+                    "Check your connection, or try again in a minute",
+                    reason="unreachable", attempts=attempts,
+                )
             return NoStreamsFound(
                 f"no provider has {title!r}", reason="no_match", attempts=attempts
             )

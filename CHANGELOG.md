@@ -4,6 +4,54 @@ All notable changes to anime-sh. Format loosely follows Keep a Changelog.
 
 ## [Unreleased]
 
+### Added
+- **Say the show, no quotes and no flags.** `anime one piece 1100` plays that
+  episode; `anime frieren` carries on from where you left off. `e1100`, `s2e5`,
+  `season 2` and a year (`hunter x hunter 1999`) are understood, and "mob psycho
+  100" is still a title. Every command that takes a title reads it the same way.
+- **The season you are in is the one you mean.** Four episodes into season 2,
+  "attack on titan" is season 2. After a finale it is the next season.
+- **`anime undo`, and `u` in the app.** Takes back a mark, a clear or a
+  favourite, on AniList as well. Marking in the app no longer asks first.
+- **`anime export` and `anime import`.** Your progress, history and favourites as
+  one JSON file. Importing never deletes and never replaces something newer.
+- **Favourites from inside the app.** The shelf was there, but only the command
+  line could put anything on it. Press `f`.
+- **Ctrl+P finds your shows** and everything the app can do, by name. It used to
+  open the framework's own palette.
+- **Tab completes your shows** as well as commands, after
+  `anime --install-completion`. `anime --help` is grouped by what you want to do.
+- **A log file** for bug reports. `anime doctor` says where it is.
+
+### Changed
+- **Episodes start in about half the time.** `anime <title>` waited 5 to 10
+  seconds for every provider to list every episode, only to print the list. Now
+  it does that when the list would explain something.
+- **With nothing on the go, the app opens on Trending.** It opened on Airing
+  today, which for a newcomer was a row of names they had never heard of.
+
+### Fixed
+- **"demon slayer" plays Demon Slayer.** It played Onigiri, a 2016 short with that
+  phrase among its aliases. "evangelion", "slime", "fate" and "hunter x hunter"
+  had the same problem. 25 real queries are now a test.
+- **With no connection, the app no longer ignores the keyboard.** Every key,
+  `q` included, was typed into the hidden search box until something loaded. It
+  now says what is wrong, retries by itself, and `r` retries at once.
+- **`continue` and `resume` no longer offer an episode that has not aired.** They
+  say when it does, and `resume` picks something you can watch.
+- **`anime mark --force` really lowers your AniList progress.** It said "synced"
+  and changed nothing.
+- **"No provider has it" is only said when every provider answered.** Otherwise
+  the message names the ones that did not.
+- **`favorite rm` and `unmark` act on the season you have**, not on the best match
+  for the words, which could be one you never touched.
+- **Marking keeps the dates of episodes you really watched**, and is saved in one
+  step instead of one per episode.
+- While searching, the panel at the top describes the first result rather than
+  the last show you looked at. A show with no announced length lists the episodes
+  that have aired straight away. Internal warnings stay out of the terminal.
+
+
 ## [0.2.94] - 2026-12-23
 
 ### Changed

@@ -56,7 +56,7 @@ class WatchOrderItem(ListItem):
     def __init__(self, relation: str, anime: Anime) -> None:
         self.anime = anime
         self.relation = relation
-        facts = [anime.format.value]
+        facts = [anime.format.label]
         if anime.year:
             facts.append(str(anime.year))
         if anime.episode_count:

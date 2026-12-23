@@ -20,7 +20,7 @@ from textual.containers import Center, Middle, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Static
 
-_HELP = """[b $background on $primary] ▶ anime-sh [/]
+_HELP = """[b $background on $primary] ▶ anime-sh [/]  [dim]press any key to close[/dim]
 
 [$primary]▍[/] [b]Move[/b]
   [b $accent]← →[/] [b $accent]h[/]          along a shelf
@@ -34,19 +34,21 @@ _HELP = """[b $background on $primary] ▶ anime-sh [/]
   [b $accent]Enter[/]          play or open whatever is highlighted
   [b $accent]/[/]              search
   [b $accent]Esc[/]            clear the search, or go back
+  [b $accent]f[/]              add to favourites, or remove
+  [b $accent]w[/]              on a show: watched, up to this episode
+  [b $accent]u[/]              undo the last mark or favourite
+  [b $accent]s[/]              on a show: pick the source yourself
+  [b $accent]n[/]  [b $accent]o[/]           on a show: next season / everything related
   [b $accent]v[/]              denser view: shelves, or the episode grid
-  [b $accent]n[/]              next season, on a show
-  [b $accent]o[/]              seasons, prequels, sequels and related titles
+  [b $accent]r[/]              reload the home page
   [b $accent]l[/]              my AniList list
   [b $accent],[/]              settings — appearance, playback, sources
   [b $accent]t[/]  [b $accent]p[/]           settings at the theme / the sources
   [b $accent]?[/]  [b $accent]q[/]           this help, and quit
-  [b $accent]Ctrl+P[/]         command palette
+  [b $accent]Ctrl+P[/]         any show or action, by name
 
 [dim]The large panel at the top always describes the poster under the cursor.
-Dimmed episodes have not aired yet.[/dim]
-
-[dim]Press any key to close.[/dim]"""
+Dimmed episodes have not aired yet.[/dim]"""
 
 
 class HelpScreen(ModalScreen):

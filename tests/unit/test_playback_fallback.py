@@ -15,7 +15,7 @@ import pytest
 from anime_sh.app import playback as playback_mod
 from anime_sh.app.playback import PlaybackService
 from anime_sh.app.providers import ProviderManager
-from anime_sh.domain.errors import NoDubAvailable, NoStreamsFound
+from anime_sh.domain.errors import NoDubAvailable, NoStreamsFound, ProviderError
 from anime_sh.domain.events import PlaybackEvent
 from anime_sh.domain.health import CircuitBreaker
 from anime_sh.domain.models import (
@@ -329,6 +329,20 @@ async def test_no_provider_matches_is_reason_no_match():
     with pytest.raises(NoStreamsFound) as e:
         await svc.play_and_track(ANIME, 1.0)
     assert e.value.reason == "no_match" and type(e.value) is NoStreamsFound
+
+
+async def test_a_provider_that_did_not_answer_is_not_a_provider_without_the_show():
+    """A dropped connection used to be reported as "no provider has 'Attack on
+    Titan'", which a minute later six of them did."""
+    class _Down(FakeProvider):
+        async def match(self, anime, audio):
+            raise ProviderError("connection reset")
+
+    svc, _, _ = _svc([_Down("down"), FakeProvider("up", matches=False)], _Player())
+    with pytest.raises(NoStreamsFound) as e:
+        await svc.play_and_track(ANIME, 1.0)
+    assert e.value.reason == "unreachable"
+    assert "down did not answer" in str(e.value) and "up" not in str(e.value).split()
 
 
 async def test_episode_missing_everywhere_is_reason_no_episode():

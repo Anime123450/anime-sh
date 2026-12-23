@@ -76,9 +76,10 @@ def test_the_very_start_of_an_episode_is_not_resumable():
 
 def test_half_episode_numbers_survive():
     """Recaps and specials are numbered 6.5, and the arithmetic must not quietly
-    turn one into 7 while you are part-way through it."""
+    turn one into 7 while you are part-way through it. Once it is finished, 7 is
+    what comes next: there is no episode 7.5 to play."""
     assert _progress(6.5, 400, 1400, False).next_episode == 6.5
-    assert _progress(6.5, 0, 0, True).next_episode == 7.5
+    assert _progress(6.5, 0, 0, True).next_episode == 7
 
 
 def test_the_shelf_keeps_every_row_resume_would_play():

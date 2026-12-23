@@ -60,7 +60,7 @@ def test_the_suggestion_says_how_to_force_a_search_anyway():
     """Refusing without an escape hatch would make a legitimately-named show
     unplayable."""
     hint = _command_suggestion("plugins", KNOWN)
-    assert 'anime play "plugins"' in hint
+    assert "anime play plugins" in hint
 
 
 @pytest.mark.parametrize("word", sorted(_NOT_A_COMMAND))

@@ -8,6 +8,7 @@ even when the network and every provider are down.
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timezone
 
 from ...domain.models import (
@@ -20,6 +21,7 @@ from ...domain.models import (
     Season,
     Status,
     Title,
+    Undone,
     WatchProgress,
 )
 from .database import Database
@@ -108,6 +110,76 @@ _ANIME_COLS = (
 )
 
 
+_SAVE_PROGRESS = (
+    "INSERT INTO progress "
+    "(anilist_id, episode, position_s, duration_s, completed, updated_at) "
+    "VALUES (?, ?, ?, ?, ?, ?) "
+    "ON CONFLICT(anilist_id, episode) DO UPDATE SET "
+    "position_s=excluded.position_s, duration_s=excluded.duration_s, "
+    "completed=excluded.completed, "
+    # Never move recency backward: an AniList pull carries the entry's
+    # (often older) updatedAt, which must not sink a show you just watched
+    # here to the bottom of Continue Watching. ISO-8601 UTC strings sort
+    # chronologically, so MAX picks the more recent touch.
+    "updated_at=MAX(progress.updated_at, excluded.updated_at)"
+)
+
+#: How many changes back `undo` can go.
+_UNDO_DEPTH = 100
+
+#: What makes a library yours, and how each table takes rows from another copy
+#: of it: never deleting, never replacing something newer. Downloads are left
+#: out, being paths on one machine.
+_PORTABLE: dict[str, tuple[str, str]] = {
+    "anime": ("OR IGNORE", ""),
+    "favorites": ("OR IGNORE", ""),
+    "progress": ("", (
+        " ON CONFLICT(anilist_id, episode) DO UPDATE SET position_s=excluded.position_s, "
+        "duration_s=excluded.duration_s, completed=excluded.completed, "
+        "updated_at=excluded.updated_at WHERE excluded.updated_at > progress.updated_at"
+    )),
+    # No key to conflict on, so the same viewing is recognised by its time.
+    "history": ("", (
+        " WHERE NOT EXISTS (SELECT 1 FROM history h WHERE h.anilist_id=:anilist_id "
+        "AND h.episode=:episode AND h.watched_at=:watched_at)"
+    )),
+}
+
+
+def _progress_params(p: WatchProgress) -> tuple:
+    return (p.anime_id.anilist, p.episode, p.position_s, p.duration_s,
+            int(p.completed), p.updated_at.isoformat())
+
+
+async def _rows(conn, table: str, anilist_id: int | None = None) -> list[dict]:
+    """Rows as plain dicts, without the row number history keeps for itself."""
+    where, args = (" WHERE anilist_id=?", (anilist_id,)) if anilist_id else ("", ())
+    cur = await conn.execute(f"SELECT * FROM {table}{where}", args)
+    return [{k: row[k] for k in row.keys() if k != "id"} for row in await cur.fetchall()]
+
+
+async def _insert(
+    conn, table: str, rows: Iterable[dict], verb: str = "", tail: str = ""
+) -> int:
+    """Insert dict rows, ignoring any column this version does not have. Returns
+    how many were added or changed. ``table`` and the SQL parts are ours."""
+    cur = await conn.execute(f"PRAGMA table_info({table})")
+    known = [c["name"] for c in await cur.fetchall() if c["name"] != "id"]
+    count = 0
+    for row in rows:
+        cols = [c for c in known if c in row]
+        cur = await conn.execute(
+            f"INSERT {verb} INTO {table} ({', '.join(cols)}) "
+            # SELECT rather than VALUES, so that a tail may have a WHERE. SQLite
+            # needs one before ON CONFLICT anyway, to tell it from a join.
+            f"SELECT {', '.join(':' + c for c in cols)}"
+            + (tail if tail.startswith(" WHERE") else f" WHERE true{tail}"),
+            {c: row[c] for c in cols},
+        )
+        count += max(cur.rowcount, 0)
+    return count
+
+
 class SqliteLibrary:
     def __init__(self, db: Database) -> None:
         self._db = db
@@ -139,39 +211,67 @@ class SqliteLibrary:
     async def save_progress(self, progress: WatchProgress) -> None:
         if progress.anime_id.anilist is None:
             return
-        conn = await self._db.connect()
-        await conn.execute(
-            "INSERT INTO progress "
-            "(anilist_id, episode, position_s, duration_s, completed, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?) "
-            "ON CONFLICT(anilist_id, episode) DO UPDATE SET "
-            "position_s=excluded.position_s, duration_s=excluded.duration_s, "
-            "completed=excluded.completed, "
-            # Never move recency backward: an AniList pull carries the entry's
-            # (often older) updatedAt, which must not sink a show you just watched
-            # here to the bottom of Continue Watching. ISO-8601 UTC strings sort
-            # chronologically, so MAX picks the more recent touch.
-            "updated_at=MAX(progress.updated_at, excluded.updated_at)",
-            (
-                progress.anime_id.anilist,
-                progress.episode,
-                progress.position_s,
-                progress.duration_s,
-                int(progress.completed),
-                progress.updated_at.isoformat(),
-            ),
-        )
-        await conn.commit()
+        async with self._db.transaction() as conn:
+            await conn.execute(_SAVE_PROGRESS, _progress_params(progress))
 
-    async def delete_progress(self, anime_id: AnimeId) -> int:
-        if anime_id.anilist is None:
+    async def edit(
+        self, anime_id: AnimeId, label: str, *,
+        save: Sequence[WatchProgress] = (), clear: bool = False,
+        favorite: bool | None = None, tracker_progress: int | None = None,
+    ) -> int:
+        aid = anime_id.anilist
+        if aid is None:
             return 0
+        async with self._db.transaction() as conn:
+            progress = await _rows(conn, "progress", aid)
+            before = {"progress": progress, "favorites": await _rows(conn, "favorites", aid)}
+            if clear:
+                await conn.execute("DELETE FROM progress WHERE anilist_id=?", (aid,))
+            await conn.executemany(_SAVE_PROGRESS, [_progress_params(p) for p in save])
+            if favorite:
+                await conn.execute(
+                    "INSERT OR IGNORE INTO favorites (anilist_id, added_at) VALUES (?, ?)",
+                    (aid, _now()),
+                )
+            elif favorite is False:
+                await conn.execute("DELETE FROM favorites WHERE anilist_id=?", (aid,))
+            await conn.execute(
+                "INSERT INTO undo (anilist_id, label, made_at, before_json, tracker_progress) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (aid, label, _now(), json.dumps(before), tracker_progress),
+            )
+            await conn.execute(
+                "DELETE FROM undo WHERE id <= (SELECT MAX(id) FROM undo) - ?", (_UNDO_DEPTH,)
+            )
+        return len(progress) if clear else len(save)
+
+    async def undo(self) -> Undone | None:
+        async with self._db.transaction() as conn:
+            cur = await conn.execute("SELECT * FROM undo ORDER BY id DESC LIMIT 1")
+            last = await cur.fetchone()
+            if last is None:
+                return None
+            aid = last["anilist_id"]
+            # Only what the change left behind. An episode watched since then is
+            # newer than the change, and undoing a mark must not lose it.
+            await conn.execute(
+                "DELETE FROM progress WHERE anilist_id=? AND updated_at <= ?",
+                (aid, last["made_at"]),
+            )
+            await conn.execute("DELETE FROM favorites WHERE anilist_id=?", (aid,))
+            for table, rows in json.loads(last["before_json"]).items():
+                await _insert(conn, table, rows, "OR IGNORE")
+            await conn.execute("DELETE FROM undo WHERE id=?", (last["id"],))
+        return Undone(last["label"], AnimeId(anilist=aid), last["tracker_progress"])
+
+    async def dump(self) -> dict[str, list[dict]]:
         conn = await self._db.connect()
-        cur = await conn.execute(
-            "DELETE FROM progress WHERE anilist_id=?", (anime_id.anilist,)
-        )
-        await conn.commit()
-        return cur.rowcount
+        return {table: await _rows(conn, table) for table in _PORTABLE}
+
+    async def merge(self, tables: Mapping[str, list[dict]]) -> dict[str, int]:
+        async with self._db.transaction() as conn:
+            return {table: await _insert(conn, table, tables.get(table, []), *how)
+                    for table, how in _PORTABLE.items()}
 
     async def all_progress(self, anime_id: AnimeId) -> list[WatchProgress]:
         if anime_id.anilist is None:
@@ -303,43 +403,42 @@ class SqliteLibrary:
     async def save_anime(self, anime: Anime) -> None:
         if anime.id.anilist is None:
             return
-        conn = await self._db.connect()
-        await conn.execute(
-            "INSERT INTO anime (anilist_id, mal_id, title_romaji, title_english, "
-            "title_native, format, status, episodes, season, year, cover_url, "
-            "synopsis, genres_json, fetched_at, next_airing_episode, next_airing_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
-            "ON CONFLICT(anilist_id) DO UPDATE SET "
-            "mal_id=excluded.mal_id, title_romaji=excluded.title_romaji, "
-            "title_english=excluded.title_english, title_native=excluded.title_native, "
-            "format=excluded.format, episodes=excluded.episodes, "
-            # Same reasoning as the schedule below, and now load-bearing for it:
-            # reading a cached schedule is gated on this column saying the show
-            # airs, so a caller that does not know the status must not be able to
-            # answer "UNKNOWN" over a real one. UNKNOWN is the enum's absent
-            # value, not a status AniList ever reports.
-            "status=COALESCE(NULLIF(excluded.status, 'UNKNOWN'), anime.status), "
-            "season=excluded.season, year=excluded.year, cover_url=excluded.cover_url, "
-            "synopsis=excluded.synopsis, genres_json=excluded.genres_json, "
-            "fetched_at=excluded.fetched_at, "
-            # Only overwrite the cached schedule when the incoming row actually
-            # carries one: a bare Anime (e.g. saved on playback) must not wipe the
-            # airing times a metadata fetch put there.
-            "next_airing_episode=COALESCE(excluded.next_airing_episode, "
-            "                             anime.next_airing_episode), "
-            "next_airing_at=COALESCE(excluded.next_airing_at, anime.next_airing_at)",
-            (
-                anime.id.anilist, anime.id.mal,
-                anime.title.romaji, anime.title.english, anime.title.native,
-                anime.format.value, anime.status.value, anime.episode_count,
-                anime.season.value if anime.season else None, anime.year,
-                anime.cover_url, anime.synopsis,
-                json.dumps(list(anime.genres)), _now(),
-                anime.next_airing_episode,
-                anime.next_airing_at.isoformat() if anime.next_airing_at else None,
-            ),
-        )
-        await conn.commit()
+        async with self._db.transaction() as conn:
+            await conn.execute(
+                "INSERT INTO anime (anilist_id, mal_id, title_romaji, title_english, "
+                "title_native, format, status, episodes, season, year, cover_url, "
+                "synopsis, genres_json, fetched_at, next_airing_episode, next_airing_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(anilist_id) DO UPDATE SET "
+                "mal_id=excluded.mal_id, title_romaji=excluded.title_romaji, "
+                "title_english=excluded.title_english, title_native=excluded.title_native, "
+                "format=excluded.format, episodes=excluded.episodes, "
+                # Same reasoning as the schedule below, and now load-bearing for it:
+                # reading a cached schedule is gated on this column saying the show
+                # airs, so a caller that does not know the status must not be able to
+                # answer "UNKNOWN" over a real one. UNKNOWN is the enum's absent
+                # value, not a status AniList ever reports.
+                "status=COALESCE(NULLIF(excluded.status, 'UNKNOWN'), anime.status), "
+                "season=excluded.season, year=excluded.year, cover_url=excluded.cover_url, "
+                "synopsis=excluded.synopsis, genres_json=excluded.genres_json, "
+                "fetched_at=excluded.fetched_at, "
+                # Only overwrite the cached schedule when the incoming row actually
+                # carries one: a bare Anime (e.g. saved on playback) must not wipe the
+                # airing times a metadata fetch put there.
+                "next_airing_episode=COALESCE(excluded.next_airing_episode, "
+                "                             anime.next_airing_episode), "
+                "next_airing_at=COALESCE(excluded.next_airing_at, anime.next_airing_at)",
+                (
+                    anime.id.anilist, anime.id.mal,
+                    anime.title.romaji, anime.title.english, anime.title.native,
+                    anime.format.value, anime.status.value, anime.episode_count,
+                    anime.season.value if anime.season else None, anime.year,
+                    anime.cover_url, anime.synopsis,
+                    json.dumps(list(anime.genres)), _now(),
+                    anime.next_airing_episode,
+                    anime.next_airing_at.isoformat() if anime.next_airing_at else None,
+                ),
+            )
 
     async def get_anime(self, anime_id: AnimeId) -> Anime | None:
         if anime_id.anilist is None:
@@ -358,13 +457,12 @@ class SqliteLibrary:
     ) -> None:
         if anime_id.anilist is None:
             return
-        conn = await self._db.connect()
-        await conn.execute(
-            "INSERT INTO history (anilist_id, episode, watched_at, provider, "
-            "seconds_watched) VALUES (?, ?, ?, ?, ?)",
-            (anime_id.anilist, episode, _now(), provider, seconds_watched),
-        )
-        await conn.commit()
+        async with self._db.transaction() as conn:
+            await conn.execute(
+                "INSERT INTO history (anilist_id, episode, watched_at, provider, "
+                "seconds_watched) VALUES (?, ?, ?, ?, ?)",
+                (anime_id.anilist, episode, _now(), provider, seconds_watched),
+            )
 
     async def list_history(self, *, limit: int = 50) -> list[HistoryItem]:
         conn = await self._db.connect()
@@ -390,26 +488,6 @@ class SqliteLibrary:
         ]
 
     # -- favorites ---------------------------------------------------------- #
-    async def add_favorite(self, anime_id: AnimeId, *, note: str | None = None) -> None:
-        if anime_id.anilist is None:
-            return
-        conn = await self._db.connect()
-        await conn.execute(
-            "INSERT INTO favorites (anilist_id, added_at, note) VALUES (?, ?, ?) "
-            "ON CONFLICT(anilist_id) DO UPDATE SET note=excluded.note",
-            (anime_id.anilist, _now(), note),
-        )
-        await conn.commit()
-
-    async def remove_favorite(self, anime_id: AnimeId) -> None:
-        if anime_id.anilist is None:
-            return
-        conn = await self._db.connect()
-        await conn.execute(
-            "DELETE FROM favorites WHERE anilist_id=?", (anime_id.anilist,)
-        )
-        await conn.commit()
-
     async def is_favorite(self, anime_id: AnimeId) -> bool:
         if anime_id.anilist is None:
             return False

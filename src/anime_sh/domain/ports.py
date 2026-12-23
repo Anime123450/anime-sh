@@ -7,6 +7,7 @@ All boundary methods are async because every real implementation does I/O.
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from datetime import date
 from typing import AsyncContextManager, AsyncIterator, Protocol, runtime_checkable
 
@@ -27,6 +28,7 @@ from .models import (
     SourceOption,
     Stream,
     StreamCandidate,
+    Undone,
     WatchProgress,
 )
 
@@ -182,12 +184,15 @@ class Tracker(Protocol):
 
     name: str
 
-    async def push(self, progress: WatchProgress, *, total: int | None = None) -> None:
-        """Push one show's progress. ``total`` (the planned episode count, when
-        known) lets the tracker mark an entry COMPLETED on its finale.
+    async def push(
+        self, progress: WatchProgress, *, total: int | None = None, lower: bool = False
+    ) -> bool:
+        """Push one show's progress, and return whether anything was written.
+        ``total`` (the planned episode count, when known) lets the tracker mark
+        an entry COMPLETED on its finale.
 
-        Progress is the only thing a push owns, and it only ever moves
-        forward: the episode you just watched says nothing about how far you
+        Progress is the only thing a push owns, and it only moves forward unless
+        ``lower`` says the user asked for less: the episode you just watched says nothing about how far you
         are overall, so rewatching an early episode must not report you as
         being back at it. A status the user chose — dropped, paused,
         rewatching — is theirs, and an implementation must leave it alone."""
@@ -213,9 +218,30 @@ class Library(Protocol):
 
     async def save_progress(self, progress: WatchProgress) -> None: ...
 
-    async def delete_progress(self, anime_id: AnimeId) -> int:
-        """Remove all progress rows for a show (an "unwatch"). Returns the count
-        deleted."""
+    async def edit(
+        self, anime_id: AnimeId, label: str, *,
+        save: Sequence[WatchProgress] = (), clear: bool = False,
+        favorite: bool | None = None, tracker_progress: int | None = None,
+    ) -> int:
+        """Change one show because the user asked to: save progress rows, clear
+        them all, or set whether it is a favorite. Returns how many rows of
+        progress were saved, or cleared.
+
+        All of it happens or none of it, and what it replaced is remembered
+        under ``label`` for :meth:`undo`. Playback does not come through here;
+        watching an episode is not something to undo."""
+
+    async def undo(self) -> Undone | None:
+        """Put back what the latest :meth:`edit` replaced. Anything watched since
+        then stays. None when there is nothing left to undo."""
+
+    async def dump(self) -> dict[str, list[dict]]:
+        """Everything that makes this library the user's, as plain rows."""
+
+    async def merge(self, tables: Mapping[str, list[dict]]) -> dict[str, int]:
+        """Add rows from :meth:`dump`, here or on another machine. Deletes nothing
+        and never replaces a row with an older one. Returns the number of rows
+        added or updated, by table."""
 
     async def all_progress(self, anime_id: AnimeId) -> list[WatchProgress]: ...
 
@@ -248,10 +274,6 @@ class Library(Protocol):
     async def list_history(self, *, limit: int = 50) -> list["HistoryItem"]: ...
 
     # favorites
-    async def add_favorite(self, anime_id: AnimeId, *, note: str | None = None) -> None: ...
-
-    async def remove_favorite(self, anime_id: AnimeId) -> None: ...
-
     async def is_favorite(self, anime_id: AnimeId) -> bool: ...
 
     async def list_favorites(self) -> list["FavoriteItem"]: ...

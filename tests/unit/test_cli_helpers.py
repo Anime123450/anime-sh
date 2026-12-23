@@ -14,7 +14,7 @@ from anime_sh.cli.main import (
 from anime_sh.domain.errors import MetadataError, NoStreamsFound
 from anime_sh.domain.models import Anime, AnimeId, ListEntry, Title
 
-from .fakes import make_anime
+from .fakes import NothingWatched, make_anime
 
 
 def test_ep_list_collapses_contiguous_runs():
@@ -200,6 +200,7 @@ class _DlContainer:
             return make_anime()
 
     search = _Search()
+    library_service = NothingWatched()
 
     async def aclose(self):
         self.closed = True

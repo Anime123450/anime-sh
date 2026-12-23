@@ -79,7 +79,7 @@ def title_block(anime, width: int, *, limit: int = 2) -> str:
 
 def facts(anime) -> str:
     """The one-line identity: format, length, year, score."""
-    bits = [anime.format.value]
+    bits = [anime.format.label]
     if anime.episode_count:
         bits.append("1 ep" if anime.episode_count == 1 else f"{anime.episode_count} eps")
     if anime.year:
