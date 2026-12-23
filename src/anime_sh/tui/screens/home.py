@@ -640,6 +640,7 @@ class HomeScreen(Screen):
             completed=self._user_completed(anime),
             synopsis_lines=self._synopsis_lines(),
             max_lines=self._hero_text_rows(),
+            facts_beside=self._hero_shows()[0],
         )
         self._text_cells = _cells(markup)
         with contextlib.suppress(Exception):
@@ -788,7 +789,7 @@ class HomeScreen(Screen):
             get = getattr(self.app.services.metadata, "get", None)
             if get is not None:
                 with contextlib.suppress(Exception):
-                    full = await get(anime.id)
+                    full = await get(anime.id) or anime
                     self.__dict__.setdefault("_full", {})[aid] = full
                     url = url or full.banner_url
                     if self._hero_id == aid:
@@ -1181,6 +1182,13 @@ class HomeScreen(Screen):
         self._set_section(sec.head_id, label or sec.label,
                           count if count is not None else len(built))
         self._adopt_focus()
+        # A refill under the cursor has to repaint the hero itself. Focus can
+        # land while the shelf is empty between the two mounts, and a cursor
+        # that ends on the index it started on moves nothing, so neither path
+        # paints: the app opened on a blank hero until an arrow key.
+        if self._focused_shelf() is shelf:
+            self._paint_hero(cards[start])
+            self._paint_shell()
 
     def _set_section(self, sec_id: str, base: str, count: int) -> None:
         """Draw a shelf label: letterspaced caps and the count.

@@ -135,7 +135,8 @@ def _rows(block: list[str]) -> int:
 
 def lines(anime, width: int, *, resume_episode: float | None = None,
           fraction: float = 0.0, synopsis_lines: int = 4,
-          completed: bool = False, max_lines: int | None = None) -> list[str]:
+          completed: bool = False, max_lines: int | None = None,
+          facts_beside: bool = False) -> list[str]:
     """The hero block, as markup lines at most ``width`` cells wide.
 
     ``max_lines`` is the rows the hero has. A short window shrinks the hero
@@ -144,9 +145,15 @@ def lines(anime, width: int, *, resume_episode: float | None = None,
     lines down to two, then the blank lines between stanzas, then the
     synopsis, the tags, and the progress bar. Title, facts, status and the
     action stay, because they are what the hero is for.
+
+    ``facts_beside`` is set when the facts column is on screen. It carries the
+    score, studio, year, episode count and next episode, so the prose leaves
+    them out; both together printed five facts twice on one row of the screen.
     """
     width = max(12, width)
-    head: list[str] = [title_block(anime, width), facts(anime)]
+    head: list[str] = [title_block(anime, width)]
+    if not facts_beside:
+        head.append(facts(anime))
 
     # Genres are the fastest way to tell whether a show is for you, and the
     # panel has the room — it was showing a synopsis and no way to place it.
@@ -156,7 +163,9 @@ def lines(anime, width: int, *, resume_episode: float | None = None,
     # cut the studio to `Studi…`. The studio is dropped from the join when it
     # will not fit whole: a truncated proper noun is worse than an absent one.
     tags = list(anime.genres[:3])
-    if anime.studio:
+    if facts_beside:
+        tags.insert(0, anime.format.value)
+    elif anime.studio:
         if cell_len(" · ".join([*tags, anime.studio])) <= width:
             tags.append(anime.studio)
         elif cell_len(" · ".join([*tags[:2], anime.studio])) <= width:
@@ -169,7 +178,8 @@ def lines(anime, width: int, *, resume_episode: float | None = None,
     # a panel that then had none left for the synopsis.
     chip = status_chip(anime, completed=completed)
     when = ""
-    if anime.is_airing and anime.next_airing_episode and anime.next_airing_at:
+    if (not facts_beside and anime.is_airing
+            and anime.next_airing_episode and anime.next_airing_at):
         when = (f"[dim]Ep {anime.next_airing_episode} "
                 f"{countdown(anime.next_airing_at)}[/dim]")
     status = f"{chip}   {when}".rstrip() if chip or when else None
