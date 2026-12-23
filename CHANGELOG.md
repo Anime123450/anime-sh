@@ -7,6 +7,13 @@ All notable changes to anime-sh. Format loosely follows Keep a Changelog.
 ## [0.2.94] - 2026-12-23
 
 ### Changed
+- **One mpv window for a whole run.** Episodes play one after another in the same
+  window instead of closing and reopening it. In the window, `>` or `Enter` goes
+  to the next episode and `<` to the previous one.
+- **Playback starts sooner.** Each provider's streams are compared as soon as its
+  own search answers, and the audio playlist and keys are fetched before mpv asks
+  for them. AniZone segments now arrive in parallel pieces, and a connection that
+  stalls is dropped after 6 seconds.
 - **The home and detail screens say each thing once.** With the facts column on
   screen, the text beside the poster no longer repeats the score, studio, year,
   episode count and next episode. On the detail screen the score and the next
@@ -19,6 +26,9 @@ All notable changes to anime-sh. Format loosely follows Keep a Changelog.
 - **The home screen no longer opens blank.** The band at the top, a third of the
   screen, could stay empty until an arrow key was pressed. It now shows the
   selected show as soon as the shelf fills.
+- **A source whose subtitle file is missing no longer wins.** Sources were scored
+  by the subtitles they list, so one whose English file returned 404 could be
+  picked, and the episode played without subtitles.
 - A focused list no longer sits on a paler slab below its last row.
 - Selecting a show AniList has no full record for no longer crashes the preview.
 - **The Homebrew instructions work again.** Homebrew now refuses to load
