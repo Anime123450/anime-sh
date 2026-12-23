@@ -1,6 +1,6 @@
 pkgbase = anime-sh
 	pkgdesc = Watch anime from your terminal - finds a source, picks a working mirror, plays it in mpv
-	pkgver = 0.2.93
+	pkgver = 0.2.94
 	pkgrel = 1
 	url = https://github.com/Anime123450/anime-sh
 	arch = any
@@ -22,7 +22,7 @@ pkgbase = anime-sh
 	optdepends = python-pillow: cover art in the TUI
 	optdepends = python-textual-image: sharper cover art on Sixel/kitty terminals (AUR)
 	optdepends = python-curl_cffi: browser-TLS impersonation for third-party providers
-	source = https://files.pythonhosted.org/packages/source/a/anime-sh/anime_sh-0.2.93.tar.gz
-	sha256sums = c2ff1647a53a8efd5947a380a9f75977302b3fcf38c8e8717f9dc64db1d6526e
+	source = https://files.pythonhosted.org/packages/source/a/anime-sh/anime_sh-0.2.94.tar.gz
+	sha256sums = dac66a4131e0d93e998e3c0b6d5c46355f97e44fc01695695de99436a72af8cd
 
 pkgname = anime-sh
