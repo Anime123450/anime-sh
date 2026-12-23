@@ -32,6 +32,7 @@ def test_a_clear_request_reads_one_way(typed, expected):
     ("mob psycho 100", "mob psycho", 100),
     ("kaiju no 8", "kaiju no", 8),
     ("hunter x hunter 1999", "hunter x hunter", 1999),
+    ("one piece 99999", "one piece", 99999),  # a typo to refuse, not a title
 ])
 def test_a_number_on_the_end_keeps_both_readings(typed, title, number):
     """Only the catalogue knows which of these are titles."""

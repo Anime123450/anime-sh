@@ -14,7 +14,7 @@ import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 
-_NUMBER = r"(\d{1,4}(?:\.\d+)?)"
+_NUMBER = r"(\d{1,6}(?:\.\d+)?)"
 _SEASON_EPISODE = re.compile(rf"\s+s(\d{{1,2}})\s*e(?:p|pisode)?\.?\s*{_NUMBER}$", re.I)
 _EPISODE = re.compile(rf"\s+(?:episode|ep|e|#)\.?\s*{_NUMBER}$", re.I)
 _SEASON = re.compile(r"\s+(?:season\s*|s)0*(\d{1,2})$", re.I)

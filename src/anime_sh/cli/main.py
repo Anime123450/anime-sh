@@ -727,7 +727,7 @@ async def _cache_op(*, clear: bool) -> None:
 def search(
     title: list[str] = typer.Argument(
         None, help="Title to search for (optional with filters).",
-        metavar="TITLE...", autocompletion=_complete_title,
+        metavar="TITLE", autocompletion=_complete_title,
     ),
     genre: list[str] = typer.Option(None, "--genre", "-g", help="Filter by genre (repeatable)."),
     year: int = typer.Option(None, "--year", help="Filter by release year."),
@@ -785,7 +785,7 @@ def random(
 def play(
     title: list[str] = typer.Argument(
         ..., help="Title, and the episode if you like. No quotes needed.",
-        metavar="TITLE...", autocompletion=_complete_title,
+        metavar="TITLE", autocompletion=_complete_title,
     ),
     episode: float = typer.Option(
         None, "-e", "--episode", help="Episode number. Default: where you left off."
@@ -846,7 +846,7 @@ def history(
 def sources(
     title: list[str] = typer.Argument(
         ..., help="Title to list sources for.",
-        metavar="TITLE...", autocompletion=_complete_title,
+        metavar="TITLE", autocompletion=_complete_title,
     ),
     dub: bool = typer.Option(False, "--dub"),
     as_json: bool = typer.Option(False, "--json"),
@@ -859,7 +859,7 @@ def sources(
 def streams(
     title: list[str] = typer.Argument(
         ..., help="Title, and the episode if you like.",
-        metavar="TITLE...", autocompletion=_complete_title,
+        metavar="TITLE", autocompletion=_complete_title,
     ),
     episode: float = typer.Option(
         None, "-e", "--episode", help="Episode number. Default: your next one."
@@ -940,7 +940,7 @@ def sync_pull() -> None:
 def download(
     title: list[str] = typer.Argument(
         ..., help="Title, then the episodes: 5, 1-12 or 1,3,5. Default: your next one.",
-        metavar="TITLE...", autocompletion=_complete_title,
+        metavar="TITLE", autocompletion=_complete_title,
     ),
     episode: str = typer.Option(None, "-e", "--episode",
                                 help="Episode(s): 5, a range 1-12, or a list 1,3,5."),
@@ -1000,7 +1000,7 @@ def prefetch(
 def next(
     title: list[str] = typer.Argument(
         ..., help="Title to find the sequel of.",
-        metavar="TITLE...", autocompletion=_complete_title,
+        metavar="TITLE", autocompletion=_complete_title,
     ),
     as_json: bool = typer.Option(False, "--json", help="Show the sequel; don't play."),
 ) -> None:
@@ -1012,7 +1012,7 @@ def next(
 def recommend(
     title: list[str] = typer.Argument(
         ..., help="A show you liked.",
-        metavar="TITLE...", autocompletion=_complete_title,
+        metavar="TITLE", autocompletion=_complete_title,
     ),
     limit: int = typer.Option(15, "-n", "--limit", min=1),
     as_json: bool = typer.Option(False, "--json"),
@@ -1025,7 +1025,7 @@ def recommend(
 def related(
     title: list[str] = typer.Argument(
         ..., help="Title to show related works for.",
-        metavar="TITLE...", autocompletion=_complete_title,
+        metavar="TITLE", autocompletion=_complete_title,
     ),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
@@ -1049,7 +1049,7 @@ def list_cmd(
 def rate(
     title: list[str] = typer.Argument(
         ..., help="Title on your list.",
-        metavar="TITLE...", autocompletion=_complete_title,
+        metavar="TITLE", autocompletion=_complete_title,
     ),
     score: float = typer.Argument(..., help="Score 0–10."),
 ) -> None:
@@ -1061,7 +1061,7 @@ def rate(
 def status(
     title: list[str] = typer.Argument(
         ..., help="Title on your list.",
-        metavar="TITLE...", autocompletion=_complete_title,
+        metavar="TITLE", autocompletion=_complete_title,
     ),
     new_status: str = typer.Argument(..., help="watching|planning|completed|paused|dropped|rewatching"),
 ) -> None:
@@ -1073,7 +1073,7 @@ def status(
 def unmark(
     title: list[str] = typer.Argument(
         ..., help="Title to clear progress for.",
-        metavar="TITLE...", autocompletion=_complete_title,
+        metavar="TITLE", autocompletion=_complete_title,
     ),
 ) -> None:
     """Forget your progress in a show, on this machine. `undo` brings it back."""
@@ -1117,7 +1117,7 @@ def stats(as_json: bool = typer.Option(False, "--json")) -> None:
 def mark(
     title: list[str] = typer.Argument(
         ..., help="Title, then the episode you are up to.",
-        metavar="TITLE...", autocompletion=_complete_title,
+        metavar="TITLE", autocompletion=_complete_title,
     ),
     episode: float = typer.Option(None, "-e", "--episode", help="Episode watched."),
     single: bool = typer.Option(
@@ -1146,7 +1146,7 @@ def mark(
 def favorite_add(
     title: list[str] = typer.Argument(
         ..., help="Title to favorite.",
-        metavar="TITLE...", autocompletion=_complete_title,
+        metavar="TITLE", autocompletion=_complete_title,
     ),
 ) -> None:
     """Add the best match for a title to favorites."""
@@ -1157,7 +1157,7 @@ def favorite_add(
 def favorite_rm(
     title: list[str] = typer.Argument(
         ..., help="Title to remove.",
-        metavar="TITLE...", autocompletion=_complete_title,
+        metavar="TITLE", autocompletion=_complete_title,
     ),
 ) -> None:
     """Remove a favorite by title."""
