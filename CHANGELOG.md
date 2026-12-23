@@ -29,20 +29,8 @@ All notable changes to anime-sh. Format loosely follows Keep a Changelog.
   it does that when the list would explain something.
 - **With nothing on the go, the app opens on Trending.** It opened on Airing
   today, which for a newcomer was a row of names they had never heard of.
-- **The home and detail screens say each thing once.** With the facts column on
-  screen, the text beside the poster no longer repeats the score, studio, year,
-  episode count and next episode. On the detail screen the score and the next
-  episode share a line, and "current" in the franchise list is no longer cut off
-  by a long title.
-- **The franchise panel shows only when there is a franchise.** On a standalone
-  show it was a heading over a third of a wide screen of nothing.
 
 ### Fixed
-- **The home screen no longer opens blank.** The band at the top, a third of the
-  screen, could stay empty until an arrow key was pressed. It now shows the
-  selected show as soon as the shelf fills.
-- A focused list no longer sits on a paler slab below its last row.
-- Selecting a show AniList has no full record for no longer crashes the preview.
 - **"demon slayer" plays Demon Slayer.** It played Onigiri, a 2016 short with that
   phrase among its aliases. "evangelion", "slime", "fate" and "hunter x hunter"
   had the same problem. 25 real queries are now a test.
@@ -63,6 +51,34 @@ All notable changes to anime-sh. Format loosely follows Keep a Changelog.
   the last show you looked at. A show with no announced length lists the episodes
   that have aired straight away. Internal warnings stay out of the terminal.
 
+
+## [0.2.94] - 2026-12-23
+
+### Changed
+- **One mpv window for a whole run.** Episodes play one after another in the same
+  window instead of closing and reopening it. In the window, `>` or `Enter` goes
+  to the next episode and `<` to the previous one.
+- **Playback starts sooner.** Each provider's streams are compared as soon as its
+  own search answers, and the audio playlist and keys are fetched before mpv asks
+  for them. AniZone segments now arrive in parallel pieces, and a connection that
+  stalls is dropped after 6 seconds.
+- **The home and detail screens say each thing once.** With the facts column on
+  screen, the text beside the poster no longer repeats the score, studio, year,
+  episode count and next episode. On the detail screen the score and the next
+  episode share a line, and "current" in the franchise list is no longer cut off
+  by a long title.
+- **The franchise panel shows only when there is a franchise.** On a standalone
+  show it was a heading over a third of a wide screen of nothing.
+
+### Fixed
+- **The home screen no longer opens blank.** The band at the top, a third of the
+  screen, could stay empty until an arrow key was pressed. It now shows the
+  selected show as soon as the shelf fills.
+- **A source whose subtitle file is missing no longer wins.** Sources were scored
+  by the subtitles they list, so one whose English file returned 404 could be
+  picked, and the episode played without subtitles.
+- A focused list no longer sits on a paler slab below its last row.
+- Selecting a show AniList has no full record for no longer crashes the preview.
 - **The Homebrew instructions work again.** Homebrew now refuses to load
   formulae from a tap nobody has trusted, so `brew tap` followed by
   `brew install anime-sh` failed. The README installs by the full name,
