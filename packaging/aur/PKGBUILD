@@ -4,7 +4,7 @@
 # than editing the version and checksum by hand.
 
 pkgname=anime-sh
-pkgver=0.2.93
+pkgver=0.2.94
 pkgrel=1
 pkgdesc="Watch anime from your terminal - finds a source, picks a working mirror, plays it in mpv"
 arch=('any')
@@ -39,7 +39,7 @@ optdepends=(
 )
 makedepends=('python-build' 'python-installer' 'python-uv-build')
 source=("https://files.pythonhosted.org/packages/source/a/anime-sh/anime_sh-$pkgver.tar.gz")
-sha256sums=('c2ff1647a53a8efd5947a380a9f75977302b3fcf38c8e8717f9dc64db1d6526e')
+sha256sums=('dac66a4131e0d93e998e3c0b6d5c46355f97e44fc01695695de99436a72af8cd')
 
 build() {
   cd "anime_sh-$pkgver"

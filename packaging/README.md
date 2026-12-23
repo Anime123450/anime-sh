@@ -66,9 +66,16 @@ dependency is not the same thing as shipping one.
 Ranked for this project specifically — a Python TUI that shells out to `mpv`,
 distributed as one Windows executable.
 
-### 1. WinGet — ruled out, and not on a technical point
+### 1. WinGet — declined once on policy, asked again
 
-**Do not resubmit this without reading why it was declined.** The manifests in
+**Resubmitted on 23/12/2026** as
+[PR #515373](https://github.com/microsoft/winget-pkgs/pull/515373), with 0.2.94
+and the full app. The PR says that the providers are still included and that
+there is still no authorisation to show. If it is declined, do not submit the
+full app again without that documentation. The rest of this section is about the
+first attempt.
+
+The manifests in
 `packaging/winget/` are correct and were never the problem: all ten validation
 stages passed, the CLA was signed, and `winget validate` was clean against
 schema 1.12.0.
@@ -88,7 +95,7 @@ while carrying a name and documentation that say it can. Removing the bundled
 providers while keeping the plugin interface they load through would invite
 users to put them straight back, which is not the spirit of the policy either.
 
-So Windows reach comes from Scoop and Chocolatey. The one thing that could
+Until that changes, Windows reach comes from Scoop and Chocolatey. The one thing that could
 honestly go to WinGet is a separate, narrower package — AniList search, list
 sync, history and statistics, no providers — under its own identifier.
 
