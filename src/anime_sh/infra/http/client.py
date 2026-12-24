@@ -16,6 +16,8 @@ not attempt to solve them.
 from __future__ import annotations
 
 import asyncio
+import ssl
+import threading
 import time
 from typing import Any, Mapping
 
@@ -25,6 +27,26 @@ DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
+
+
+_tls: ssl.SSLContext | None = None
+_tls_lock = threading.Lock()
+
+
+def _read_tls() -> ssl.SSLContext:
+    global _tls
+    with _tls_lock:
+        if _tls is None:
+            _tls = httpx.create_ssl_context()
+        return _tls
+
+
+async def tls_context() -> ssl.SSLContext:
+    """The trusted certificates, read once and shared.
+
+    It takes about 40 ms. Every provider did it on the app's own thread the first
+    time it was asked something, and every poster did it again."""
+    return await asyncio.to_thread(_read_tls)
 
 
 class HttpError(Exception):
@@ -224,7 +246,10 @@ class HttpClient:
 
     async def _send_httpx(self, method, url, params, json, headers):
         if self._httpx is None:
-            self._httpx = httpx.AsyncClient(timeout=self._timeout, follow_redirects=True)
+            tls = await tls_context()
+            if self._httpx is None:  # unless another request got here first
+                self._httpx = httpx.AsyncClient(
+                    timeout=self._timeout, follow_redirects=True, verify=tls)
         r = await self._httpx.request(
             method, url, params=params, json=json, headers=headers
         )

@@ -188,6 +188,10 @@ built-in theme keeps working:
 | `$error` | failed | unavailable shelves |
 | `$text` / `$text-muted` | body / label | — |
 
+In markup, write `MUTED` and `DISABLED` from `tui/format.py` for the quiet two.
+Textual drops the theme's percentage when it reads `$text-muted` from markup, and
+the text comes out at full strength.
+
 `$accent` meaning exactly one thing is the rule that makes focus unambiguous.
 It is why shelf labels are foreground rather than accent: a heading is
 structure, not interaction.

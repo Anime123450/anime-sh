@@ -85,7 +85,7 @@ async def test_cursor_stays_on_the_chosen_episode_when_marks_repaint():
                 WatchProgress(AnimeId(anilist=1), n, 1400, 1400, now, completed=True))
         app._on_playback_event(PlaybackEvent("episode done", "completed", 2))
         await _settle(app, pilot)
-        assert [it.watched for it in episodes.children][:3] == [True, True, False]
+        assert [it.watched for it in episodes.items][:3] == [True, True, False]
         assert episodes.index == 3
 
 

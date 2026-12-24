@@ -38,6 +38,11 @@ def test_fast_best_cell_matches_the_original_exactly():
     for _ in range(3000):
         cell = [tuple(rng.randrange(256) for _ in range(3)) for _ in range(6)]
         assert _best_cell(cell) == _old_best_cell(cell)
+    # Few colours means many splits that are equally good, where the order they
+    # are tried in decides.
+    for _ in range(3000):
+        cell = [tuple(rng.choice((0, 1, 254, 255)) for _ in range(3)) for _ in range(6)]
+        assert _best_cell(cell) == _old_best_cell(cell)
     flat = [(10, 10, 10)] * 6
     assert _best_cell(flat) == _old_best_cell(flat)
 

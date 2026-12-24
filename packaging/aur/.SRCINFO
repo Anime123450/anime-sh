@@ -15,6 +15,7 @@ pkgbase = anime-sh
 	depends = python-pydantic
 	depends = python-pydantic-settings
 	depends = python-rich
+	depends = python-sniffio
 	depends = python-typer
 	depends = mpv
 	optdepends = ffmpeg: for `anime download` and `anime prefetch`

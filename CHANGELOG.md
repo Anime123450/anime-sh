@@ -59,7 +59,13 @@ All notable changes to anime-sh. Format loosely follows Keep a Changelog.
   not on screen. Now they move the cursor, in every list. On the home page it also
   follows the mouse wheel, one click selects the card you clicked, and adding a
   favourite no longer pushes the shelf you are on out of the window.
-- **Arrow keys keep up on a long show.** Every press laid out every episode again.
+- **A long show no longer freezes the app.** Opening ONE PIECE stopped it for 16
+  to 22 seconds in all, changing the layout for 16 more, and each arrow key laid
+  out every episode again. Now opening it costs about 2 seconds, in short pieces,
+  and the keys answer at once.
+- **Watched episodes are dim.** Their numbers, the ○ beside the rest and the ones
+  you cannot play were meant to be the quietest text on the page, and came out the
+  brightest.
 - **Settings and "Seasons & related" use the whole window.** Both lists stopped at
   ten lines, however tall it was.
 - **The key that closes the help does only that.** `?` and then `q` quit the app.

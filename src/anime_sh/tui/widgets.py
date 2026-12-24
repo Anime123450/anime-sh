@@ -4,14 +4,24 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+from rich.segment import Segment
+from textual import events
 from textual.binding import Binding
 from textual.containers import VerticalScroll
+from textual.content import Content
+from textual.geometry import Region, Size
+from textual.message import Message
+from textual.reactive import reactive
 from textual.screen import Screen
+from textual.scroll_view import ScrollView
+from textual.strip import Strip
+from textual.style import Style
+from textual.visual import Visual
 from textual.widget import Widget
 from textual.widgets import Label, ListItem, ListView, Static
 
 from ..domain.models import Anime
-from .format import progress_bar
+from .format import DISABLED, MUTED, progress_bar
 from .rows import Columns, Row, _lit, fit, render
 
 
@@ -81,6 +91,27 @@ def page_from(tops: list[int], here: int, step: int, room: int) -> int:
     return there
 
 
+#: Keys that move the cursor by more than a step. Textual's own scroll the page out
+#: from under it.
+_PAGE_KEYS = [
+    Binding("pagedown", "cursor_page(1)", show=False),
+    Binding("pageup", "cursor_page(-1)", show=False),
+    Binding("home,g", "cursor_edge(0)", show=False),
+    Binding("end,G", "cursor_edge(-1)", show=False),
+]
+
+
+def scroll_on(inside: Widget, step: int, *, edge: bool = False) -> None:
+    """Scroll whatever is nearest around ``inside`` and still can."""
+    for box in inside.ancestors_with_self:
+        if isinstance(box, Widget) and box.allow_vertical_scroll and (
+            box.scroll_y < box.max_scroll_y if step > 0 else box.scroll_y > 0
+        ):
+            far = box.max_scroll_y if edge else box.size.height
+            box.scroll_relative(y=step * far, animate=False)
+            return
+
+
 class CursorList(ListView):
     """A list where every key that moves you moves the cursor.
 
@@ -96,10 +127,7 @@ class CursorList(ListView):
     BINDINGS = [
         Binding("j", "cursor_down", show=False),
         Binding("k", "cursor_up", show=False),
-        Binding("pagedown", "cursor_page(1)", show=False),
-        Binding("pageup", "cursor_page(-1)", show=False),
-        Binding("home,g", "cursor_edge(0)", show=False),
-        Binding("end,G", "cursor_edge(-1)", show=False),
+        *_PAGE_KEYS,
     ]
 
     _seat: tuple[ListItem, int, int] | None = None
@@ -166,13 +194,7 @@ class CursorList(ListView):
             if passed or row is not self.here():
                 self.go_to(row)
                 return
-        for box in self.ancestors_with_self:
-            if isinstance(box, Widget) and box.allow_vertical_scroll and (
-                box.scroll_y < box.max_scroll_y if step > 0 else box.scroll_y > 0
-            ):
-                far = box.max_scroll_y if edge else box.size.height
-                box.scroll_relative(y=step * far, animate=False)
-                return
+        scroll_on(self, step, edge=edge)
 
     def action_cursor_down(self) -> None:
         self._along(1)
@@ -197,113 +219,293 @@ class CursorList(ListView):
         self._move(rows, to, step)
 
 
-class EpisodeGrid(CursorList):
-    """A list laid out as a grid, whose cursor moves like one.
-
-    A ListView cursor is linear, so Down goes to the next *item* — which, once
-    the items are tiled into columns, reads as moving one cell to the right.
-
-    `columns` is set by whoever sizes the grid; 1 keeps this behaving exactly
-    like an ordinary list until then.
-    """
-
-    columns = 1
-
-    def in_line(self) -> list[ListItem]:
-        cells = list(self.children)
-        if not cells or self.index is None:
-            return cells
-        line = cells[self.index % self.columns::self.columns]
-        # The last row is often short. Down lands on its last episode.
-        return line if (len(cells) - 1) // self.columns < len(line) else [*line, cells[-1]]
-
-
-class EpisodeItem(ListItem):
-    """A ListItem for a single episode, styled by state: watched (✓, dim),
-    in-progress (▸ + a mini progress bar), up-next (▶, highlighted), plain
-    unwatched (○), or not-yet-available (dim, with an air countdown)."""
+class EpisodeItem:
+    """One episode, styled by state: watched (✓, dim), in-progress (▸ + a mini
+    progress bar), up-next (▶, highlighted), plain unwatched (○), or
+    not-yet-available (dim, with an air countdown)."""
 
     def __init__(self, number: float, *, watched: bool = False, resume_s: int = 0,
                  available: bool = True, progress_pct: int | None = None,
                  air_label: str | None = None, is_next: bool = False,
-                 width: int = 4, downloaded: bool = False,
-                 layout: str = "grid") -> None:
+                 width: int = 4, downloaded: bool = False) -> None:
         self.number = number
         self.available = available
         self.watched = watched
+        self.resume_s = resume_s
         self.progress_pct = progress_pct
+        self.air_label = air_label
         self.is_next = is_next
         self.downloaded = downloaded
-        # The full sentence — "Episode 5 · not on this source", the progress bar,
-        # the air countdown — is kept, but it no longer lives in the cell. A
-        # variable-length label cannot tile into a grid, and a one-per-line list
-        # of 1175 ONE PIECE episodes is not something anyone can use. The cell
-        # carries state and number; the screen shows this line for whichever
-        # episode the cursor is on.
-        self.detail = self._label(
-            number, watched, resume_s, available, progress_pct, air_label, is_next
-        )
-        if downloaded:
-            self.detail += "  [dim]· on disk[/dim]"
-        # Both renderings already existed — the tiled cell, and the sentence
-        # under the grid. The `list` layout is that sentence promoted back into
-        # the row it came from, which is what the screen looked like before the
-        # grid and what some people would rather have: every episode's state
-        # spelled out, at the cost of one line each.
-        self.layout_name = layout
-        super().__init__(Label(
-            self.detail if layout == "list" else self._cell(
-                number, watched, resume_s, available, progress_pct, is_next,
-                width, downloaded,
-            )
-        ))
+        self.width = width
 
-    @staticmethod
-    def _cell(number, watched, resume_s, available, progress_pct, is_next, width,
-              downloaded=False):
-        """One uniform grid cell: a state glyph, the episode number, and a slot
-        saying whether it is on disk.
+    @property
+    def cell(self) -> Content:
+        """A glyph for its state, its number, and a slot for whether it is on disk.
 
-        Right-aligned to a common width so the columns line up whatever the
-        series length — 9 and 1175 sit in the same grid without ragging it.
+        The same width for every episode of a show, 9 and 1175 alike, which is
+        what lets them tile: 1175 to a line is not something anyone can use.
 
         "On disk" is a second, independent fact about an episode: it can be
         watched *and* downloaded, or unwatched and downloaded. It cannot share
         the glyph, which already carries watch state, so it gets a trailing slot
-        of its own — a space when absent, so every cell stays the same width and
-        the grid keeps its columns.
+        of its own, a space when absent.
         """
-        n = f"{number:g}".rjust(width)
-        disk = "[dim]⤓[/dim]" if downloaded else " "
-        if not available:
-            return f"[$text-disabled]· {n}[/]{disk}"
-        if watched:
-            return f"[$success]✓[/] [$text-muted]{n}[/]{disk}"
-        if progress_pct or resume_s:
-            return f"[b $accent]▸ {n}[/]{disk}"
-        if is_next:
-            return f"[b $primary]▶ {n}[/]{disk}"
-        return f"[$text-muted]○[/] {n}{disk}"
+        n = f"{self.number:g}".rjust(self.width)
+        disk = ("⤓", "dim") if self.downloaded else " "
+        if not self.available:
+            return Content.assemble((f"· {n}", DISABLED), disk)
+        if self.watched:
+            return Content.assemble(("✓", "$success"), " ", (n, MUTED), disk)
+        if self.progress_pct or self.resume_s:
+            return Content.assemble((f"▸ {n}", "bold $accent"), disk)
+        if self.is_next:
+            return Content.assemble((f"▶ {n}", "bold $primary"), disk)
+        return Content.assemble(("○", MUTED), f" {n}", disk)
 
-    @staticmethod
-    def _label(number, watched, resume_s, available, progress_pct, air_label, is_next):
-        n = f"{number:g}"
-        if not available:
+    @property
+    def detail(self) -> str:
+        """The whole sentence: "Episode 5 · not on this source", the progress bar,
+        the air countdown. The `list` layout has it in the row, and the others
+        have it under the grid for the episode the cursor is on."""
+        return self._sentence() + ("  [dim]· on disk[/dim]" if self.downloaded else "")
+
+    def _sentence(self) -> str:
+        n = f"{self.number:g}"
+        if not self.available:
             # Why it can't be played. "Hasn't aired" and "this source doesn't
             # carry it" are different things, and calling both "not aired yet"
             # made a season that finished airing in 2025 claim its later episodes
             # were unreleased — when really the chosen source only had four.
-            tail = air_label or "not on this source"
-            return f"[$text-disabled]·  Episode {n}  · {tail}[/]"
-        if watched:
-            return f"[$success]✓[/]  [$text-muted]Episode {n}[/]"
-        if progress_pct or resume_s:
-            pct = progress_pct or 0
+            tail = self.air_label or "not on this source"
+            return f"[{DISABLED}]·  Episode {n}  · {tail}[/]"
+        if self.watched:
+            return f"[$success]✓[/]  [{MUTED}]Episode {n}[/]"
+        if self.progress_pct or self.resume_s:
+            pct = self.progress_pct or 0
             bar = progress_bar(pct / 100, 10, color="$accent")
             return f"[b $accent]▸  Episode {n}[/]   {bar}  [$accent]{pct}%[/]"
-        if is_next:
-            return f"[b $primary]▶  Episode {n}[/]  [$text-muted]· up next[/]"
-        return f"[$text-muted]○[/]  Episode {n}"
+        if self.is_next:
+            return f"[b $primary]▶  Episode {n}[/]  [{MUTED}]· up next[/]"
+        return f"[{MUTED}]○[/]  Episode {n}"
+
+
+class EpisodeGrid(ScrollView, can_focus=True, inherit_bindings=False):
+    """A show's episodes, as many across as fit, and a cursor that moves like one.
+
+    It draws them itself. As a ListView each episode was two widgets, and Textual
+    lays out every widget there is when one of them changes: ONE PIECE froze the
+    app for seconds on the way in, and again at each mark. Now a thousand episodes
+    cost what the ones in the window do.
+    """
+
+    BINDINGS = [
+        Binding("up", "cursor_rows(-1)", show=False),
+        Binding("down", "cursor_rows(1)", show=False),
+        Binding("left", "cursor_step(-1)", show=False),
+        Binding("right", "cursor_step(1)", show=False),
+        Binding("enter", "select_cursor", show=False),
+        Binding("k", "cursor_rows(-1)", show=False),
+        Binding("j", "cursor_rows(1)", show=False),
+        *_PAGE_KEYS,
+    ]
+    ALLOW_SELECT = False
+    COMPONENT_CLASSES = {"episodes--cursor", "episodes--marker"}
+    DEFAULT_CSS = """
+    EpisodeGrid { overflow-x: hidden; text-wrap: nowrap; }
+    """
+
+    #: Which episode the cursor is on. Putting it where it already is counts:
+    #: the mouse wheel may have gone past, or the episode may have changed.
+    index: reactive[int | None] = reactive(None, always_update=True, init=False)
+
+    class Highlighted(Message):
+        """The cursor is on this episode."""
+
+        def __init__(self, item: EpisodeItem) -> None:
+            self.item = item
+            super().__init__()
+
+    class Selected(Message):
+        """Enter, or a click, on this episode."""
+
+        def __init__(self, item: EpisodeItem) -> None:
+            self.item = item
+            super().__init__()
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.items: list[EpisodeItem] = []
+        self.columns = 1
+        self._cell: int | None = None
+        self._indent = 1
+        #: The lines drawn so far, without the cursor.
+        self._drawn: dict[int, Strip] = {}
+
+    @property
+    def current(self) -> EpisodeItem | None:
+        """The episode under the cursor."""
+        return None if self.index is None else self.items[self.index]
+
+    def fill(self, items: list[EpisodeItem], index: int) -> None:
+        """Show these episodes, with the cursor on the one at ``index``."""
+        self.items = items
+        self._lay_out()
+        self.index = index
+
+    def arrange(self, columns: int, cell: int | None = None, indent: int = 1) -> None:
+        """Put them ``columns`` across, each ``cell`` wide.
+
+        Without a width an episode has the row to itself, and is spelled out in it.
+        """
+        if (columns, cell, indent) != (self.columns, self._cell, self._indent):
+            self.columns, self._cell, self._indent = columns, cell, indent
+            self._lay_out()
+            self._show_row()
+
+    def _lay_out(self) -> None:
+        self._drawn.clear()
+        self.virtual_size = Size(0, -(-len(self.items) // self.columns))
+        self.refresh()
+
+    # -- drawing ------------------------------------------------------------ #
+    def render_line(self, y: int) -> Strip:
+        row = y + self.scroll_offset.y
+        if row not in self._drawn:
+            start = row * self.columns
+            self._drawn[row] = self._draw(
+                self.items[start:start + self.columns], self.visual_style)
+        line = self._drawn[row]
+        if self.index is not None and row == self.index // self.columns:
+            cell = self._draw([self.items[self.index]],
+                              self.get_visual_style("episodes--cursor"))
+            if self.has_focus:
+                bar = self.get_visual_style("episodes--cursor", "episodes--marker")
+                cell = Strip.join([Strip([Segment("█", bar.rich_style)], 1), cell.crop(1)])
+            at = self.index % self.columns * cell.cell_length
+            line = Strip.join([line.crop(0, at), cell, line.crop(at + cell.cell_length)])
+        return line.adjust_cell_length(
+            self.scrollable_content_region.width, self.visual_style.rich_style)
+
+    def _draw(self, items: list[EpisodeItem], style: Style) -> Strip:
+        """These side by side, each behind the column a row keeps for the marker."""
+        width = self._cell or self.scrollable_content_region.width
+        before = " " * (1 + self._indent)
+        cells = [Content.assemble(before, Content.from_markup(item.detail)
+                                  if self._cell is None else item.cell)
+                 for item in items]
+        line = Content("").join(
+            [cell.truncate(width, ellipsis=True, pad=True) for cell in cells])
+        strips = Visual.to_strips(self, line, width * len(items), 1, style)
+        return strips[0] if strips else Strip.blank(0)
+
+    def notify_style_update(self) -> None:
+        self._drawn.clear()  # another theme
+        super().notify_style_update()
+
+    def on_resize(self) -> None:
+        self._drawn.clear()  # a spelled-out episode is as wide as the row
+        self._show_row()
+
+    # -- the cursor --------------------------------------------------------- #
+    def validate_index(self, index: int | None) -> int | None:
+        if index is None or not self.items:
+            return None
+        return max(0, min(index, len(self.items) - 1))
+
+    def watch_index(self, old: int | None, new: int | None) -> None:
+        for i in {old, new} - {None}:
+            self.refresh_line(i // self.columns)
+        if new is not None:
+            self._show_row()
+            self.post_message(self.Highlighted(self.items[new]))
+
+    @property
+    def cursor_region(self) -> Region:
+        """Where on the screen the cursor is, or would be if there were room."""
+        x, y, width, _ = self.scrollable_content_region
+        row, column = divmod(self.index or 0, self.columns)
+        cell = self._cell or width
+        return Region(x + column * cell, y + row - self.scroll_offset.y, cell, 1)
+
+    def _seen(self) -> Region:
+        """As much of the list as the page has in its window."""
+        region = self.scrollable_content_region
+        for box in self.ancestors:
+            if isinstance(box, Widget):
+                region = region.intersection(box.region)
+        return region
+
+    def _show_row(self) -> None:
+        """Keep the cursor's row in the list's own window."""
+        if self.index is not None and self.size:
+            self.scroll_to_region(Region(0, self.index // self.columns, 1, 1),
+                                  animate=False, force=True, immediate=True)
+
+    def show_cursor(self) -> None:
+        """Keep it in the page's window too, which can be shorter than the list."""
+        if self.index is None:
+            return
+        self._show_row()
+        page = next((box for box in self.ancestors
+                     if isinstance(box, Widget) and box.max_scroll_y), None)
+        if page is None:
+            return
+        down = 0  # the page, to the top of the list
+        for box in self.ancestors_with_self:
+            if box is page:
+                break
+            down += box.virtual_region.y
+        row = self.index // self.columns
+        if row == 0:
+            # What is above it comes back too. The row goes last, so in a window
+            # too short for both it is the row you get.
+            page.scroll_to(y=0, animate=False, immediate=True)
+        page.scroll_to_region(Region(0, down + row - self.scroll_offset.y, 1, 1),
+                              animate=False, immediate=True)
+
+    def _move(self, to: int, step: int, *, edge: bool = False) -> None:
+        """The cursor to ``to``, or the page along if it is there already."""
+        here, seen = self.cursor_region, self._seen()
+        # There already, but the mouse wheel has gone past it: back to it.
+        passed = here.y < seen.y if step < 0 else here.bottom > seen.bottom
+        if self.items and (passed or to != self.index):
+            self.index = to
+            self.show_cursor()
+        else:
+            scroll_on(self, step, edge=edge)
+
+    def action_cursor_rows(self, step: int) -> None:
+        here, last = self.index or 0, len(self.items) - 1
+        # No further than there are rows, so never from one end to the other. The
+        # last row is often short: Down lands on its last episode.
+        row = max(0, min(here // self.columns + step, last // self.columns))
+        self._move(min(row * self.columns + here % self.columns, last), step)
+
+    def action_cursor_page(self, step: int) -> None:
+        # One row less than there is room for: the row you leave stays in sight.
+        self.action_cursor_rows(step * max(1, self._seen().height - 1))
+
+    def action_cursor_edge(self, end: int) -> None:
+        self._move(len(self.items) - 1 if end else 0, 1 if end else -1, edge=True)
+
+    def action_cursor_step(self, step: int) -> None:
+        if self.index is not None:
+            self.index += step
+            self.show_cursor()
+
+    def action_select_cursor(self) -> None:
+        if self.current:
+            self.post_message(self.Selected(self.current))
+
+    def on_click(self, event: events.Click) -> None:
+        at = event.get_content_offset(self)
+        if at is None:
+            return
+        column = at.x // (self._cell or self.size.width)
+        i = (at.y + self.scroll_offset.y) * self.columns + column
+        if column < self.columns and i < len(self.items):
+            self.index = i
+            self.action_select_cursor()
 
 
 # Fixed columns after the title: provider, episode count, audio. Fixed so the eye

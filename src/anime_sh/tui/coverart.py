@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import logging
 from collections import OrderedDict
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 
 from rich.text import Text
 
@@ -682,7 +682,22 @@ def cover_known_missing(url: str) -> bool:
     return url in _KNOWN_MISSING
 
 
-async def fetch_cover(url: str) -> bytes | None:
+@asynccontextmanager
+async def cover_client():
+    """An HTTP client for :func:`fetch_cover`, to fetch several covers with.
+
+    They all come from one host, and connecting costs more than the picture."""
+    import httpx
+
+    from ..infra.http.client import tls_context
+
+    async with httpx.AsyncClient(
+        timeout=8.0, follow_redirects=True, verify=await tls_context()
+    ) as client:
+        yield client
+
+
+async def fetch_cover(url: str, client=None) -> bytes | None:
     """Cover bytes, from disk if they are there and the network if not.
 
     Returns None on any failure (offline, 404, …). Never raises: a cover is
@@ -693,10 +708,8 @@ async def fetch_cover(url: str) -> bytes | None:
     if (hit := cached_cover(url)) is not None:
         return hit
     try:
-        import httpx
-
-        async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
-            resp = await client.get(url)
+        async with nullcontext(client) if client else cover_client() as http:
+            resp = await http.get(url)
             if resp.status_code == 200 and resp.content:
                 _store_cover(url, resp.content)
                 _KNOWN_MISSING.pop(url, None)
@@ -733,37 +746,9 @@ def _build_sextants() -> list[str]:
 _SEXTANTS = _build_sextants()
 
 
-def _mean(pixels: list[tuple[int, int, int]]) -> tuple[int, int, int]:
-    n = len(pixels)
-    return (
-        sum(p[0] for p in pixels) // n,
-        sum(p[1] for p in pixels) // n,
-        sum(p[2] for p in pixels) // n,
-    )
-
-
-def _sqerr(pixels: list[tuple[int, int, int]], c: tuple[int, int, int]) -> int:
-    return sum((p[0] - c[0]) ** 2 + (p[1] - c[1]) ** 2 + (p[2] - c[2]) ** 2
-               for p in pixels)
-
-
-#: For each of the 64 sextant masks, which of the six pixels are foreground.
-_MASK_FG = tuple(tuple(i for i in range(6) if m & (1 << i)) for m in range(64))
-_MASK_BG = tuple(tuple(i for i in range(6) if not m & (1 << i)) for m in range(64))
-
-
-def _group(idx, r, g, b, q):
-    """Mean colour (floored, as `_mean`) and squared error of the pixels ``idx``.
-
-    Uses sum(x^2) - 2*m*sum(x) + n*m^2 per channel, which is exactly
-    `_sqerr(pixels, _mean(pixels))` without walking the pixels twice."""
-    n = len(idx)
-    sr = sg = sb = sq = 0
-    for i in idx:
-        sr += r[i]; sg += g[i]; sb += b[i]; sq += q[i]
-    mr, mg, mb = sr // n, sg // n, sb // n
-    err = sq - 2 * (mr * sr + mg * sg + mb * sb) + n * (mr * mr + mg * mg + mb * mb)
-    return (mr, mg, mb), err
+#: The ways to split a cell's six pixels in two: which ones take the glyph's
+#: colour. The other 32 masks are these with the colours swapped.
+_SPLITS = tuple(tuple(i for i in range(6) if m & (1 << i)) for m in range(32))
 
 
 def _best_cell(cell: list[tuple[int, int, int]]) -> tuple[str, tuple, tuple]:
@@ -771,29 +756,35 @@ def _best_cell(cell: list[tuple[int, int, int]]) -> tuple[str, tuple, tuple]:
     2×3 pixel block. Trying every two-colour split (rather than a fixed
     brightness threshold) keeps smooth areas smooth and snaps real edges sharp.
 
-    Same answer as the original per-mask `_mean`/`_sqerr` scan, about 5x
-    faster: the hero cover is re-rendered whenever the cursor moves."""
+    Each side is painted its mean colour. The squared error of ``n`` pixels
+    against ``c`` is sum(x²) + c·(n·c − 2·sum(x)) per channel, and sum(x²) is the
+    same for every split, so only the rest is compared. This runs about 700
+    times for one poster."""
     r = [p[0] for p in cell]
     g = [p[1] for p in cell]
     b = [p[2] for p in cell]
-    q = [p[0] * p[0] + p[1] * p[1] + p[2] * p[2] for p in cell]
-    best_err = None
-    best = (" ", cell[0], cell[0])
-    for mask in range(64):
-        fgi = _MASK_FG[mask]
-        bgi = _MASK_BG[mask]
-        if fgi:
-            fg, e1 = _group(fgi, r, g, b, q)
-        else:
-            fg, e1 = None, 0
-        if bgi:
-            bg, e2 = _group(bgi, r, g, b, q)
-        else:
-            bg, e2 = None, 0
-        err = e1 + e2
-        if best_err is None or err < best_err:
-            best_err = err
-            best = (_SEXTANTS[mask], fg or bg, bg or fg)
+    tr, tg, tb = sum(r), sum(g), sum(b)
+    mr, mg, mb = tr // 6, tg // 6, tb // 6
+    # Mask 0: the whole cell in one colour.
+    least = (mr * (6 * mr - 2 * tr) + mg * (6 * mg - 2 * tg) + mb * (6 * mb - 2 * tb))
+    best = (_SEXTANTS[0], (mr, mg, mb), (mr, mg, mb))
+    for mask in range(1, 32):
+        idx = _SPLITS[mask]
+        n = len(idx)
+        o = 6 - n
+        sr = sg = sb = 0
+        for i in idx:
+            sr += r[i]
+            sg += g[i]
+            sb += b[i]
+        ur, ug, ub = tr - sr, tg - sg, tb - sb
+        fr, fg, fb = sr // n, sg // n, sb // n
+        br, bg, bb = ur // o, ug // o, ub // o
+        err = (fr * (n * fr - 2 * sr) + fg * (n * fg - 2 * sg) + fb * (n * fb - 2 * sb)
+               + br * (o * br - 2 * ur) + bg * (o * bg - 2 * ug) + bb * (o * bb - 2 * ub))
+        if err < least:
+            least = err
+            best = (_SEXTANTS[mask], (fr, fg, fb), (br, bg, bb))
     return best
 
 

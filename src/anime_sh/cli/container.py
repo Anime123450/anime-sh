@@ -221,13 +221,14 @@ class Container:
         # Closing the loop the other way: playback prefers an episode already on
         # disk, and DownloadService is what knows where that would be.
         #
-        # Deliberately a late-bound lambda rather than `self.download.local_path`.
+        # Deliberately late-bound lambdas rather than `self.download.local_path`.
         # `download` is built *from* `playback`, so resolving it here would
         # recurse; deferring to call time means `playback` is already cached by
-        # the point the lambda runs. Passing the bound method eagerly would
+        # the point a lambda runs. Passing a bound method eagerly would
         # deadlock the graph — and dropping this line entirely is worse, because
         # it silently disables offline playback rather than failing loudly.
-        playback.set_local_source(lambda *a, **kw: self.download.local_path(*a, **kw))
+        playback.set_local_source(lambda *a, **kw: self.download.local_path(*a, **kw),
+                                  lambda *a: self.download.on_disk(*a))
         if self.settings is not None:
             playback.set_session_source(self._session_settings)
         return playback

@@ -70,12 +70,12 @@ async def test_a_failing_worker_does_not_exit_the_app():
         await wait_for_workers(app)
 
         async def _bad(*a, **k):
-            raise RuntimeError("render exploded [/x]")
+            raise RuntimeError("disk exploded [/x]")
 
-        d._render_episodes = _bad
-        d._relayout_episodes()
+        app.services.library.toggle_favorite = _bad
+        await pilot.press("f")
         await wait_for_workers(app)
         await pilot.pause()
         assert app.is_running
-        assert any("render exploded [/x]" in n.message and n.markup is False
+        assert any("disk exploded [/x]" in n.message and n.markup is False
                    for n in app._notifications)

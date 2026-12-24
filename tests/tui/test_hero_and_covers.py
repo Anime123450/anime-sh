@@ -121,7 +121,7 @@ def _spying(monkeypatch) -> list[str]:
 
     seen: list[str] = []
 
-    async def _fetch(url):
+    async def _fetch(url, client=None):
         seen.append(url)
         return None
 

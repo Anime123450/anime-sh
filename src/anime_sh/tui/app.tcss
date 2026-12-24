@@ -328,15 +328,22 @@ ListView:focus > ListItem.-highlight {
     border-left: thick $accent;
 }
 
-/* The default box is already one row, so dense has only its margin left to
-   give. It keeps the focus bar — that is a state indicator, not decoration. */
-/* The `compact` episode layout. `_CELL_GAP` is not a gutter drawn between
-   cells — it is the row's padding, which is why closing the gap without closing
-   the padding clipped every episode number to its first digit. The two have to
-   move together, so the layout that narrows the cell narrows the padding here.
-   The marker's column stays. */
-#episodes.-compact > ListItem {
-    padding: 0;
+/* The episode grid draws its own cells, and draws the cursor as the rows above
+   do: these are their rules, by name. */
+EpisodeGrid > .episodes--cursor {
+    color: $block-cursor-blurred-foreground;
+    background: $panel;
+    text-style: $block-cursor-blurred-text-style;
+}
+
+EpisodeGrid:focus > .episodes--cursor {
+    color: $block-cursor-foreground;
+    background: $primary 40%;
+    text-style: $block-cursor-text-style;
+}
+
+EpisodeGrid > .episodes--marker {
+    color: $accent;
 }
 
 #results-empty {

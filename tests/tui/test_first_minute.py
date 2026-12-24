@@ -53,6 +53,9 @@ async def _running(library, size=(120, 30), metadata=None):
 
 async def _settle(app, pilot):
     await wait_for_workers(app)
+    # Twice: a page that scrolls to keep its place does so once it has been laid
+    # out, and is drawn there on the next turn.
+    await pilot.pause()
     await pilot.pause()
 
 
@@ -166,7 +169,7 @@ async def test_a_short_window_can_read_the_help_to_its_end(library):
         assert "↑ ↓ for the rest" in _on_screen(app)
         assert "have not aired yet" not in _on_screen(app), "test premise: it fits"
         await pilot.press("end")
-        await _settle(app, pilot)
+        await pilot.wait_for_animation()
         assert "have not aired yet" in _on_screen(app)
 
 

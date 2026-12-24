@@ -65,6 +65,22 @@ def test_alt_title_lists_are_scored():
     assert m.scored_matches(anime, [item])[0]["_score"] == 1.0
 
 
+def test_two_titles_are_compared_once(monkeypatch):
+    # Every site lists the same few shows, and each search term scores them again.
+    compared = []
+    real = m.SequenceMatcher
+    monkeypatch.setattr(
+        m, "SequenceMatcher", lambda *pair: compared.append(pair) or real(*pair))
+    m.pair_score.cache_clear()
+    answers = [
+        m.scored_matches(KAIJU, [{"id": site, "title": "Kaiju No. 8 (Dub)"}])
+        for site in "abc"
+    ]
+    assert [a[0]["_score"] for a in answers] == [answers[0][0]["_score"]] * 3
+    assert compared
+    assert len(compared) == len(set(compared))
+
+
 # -- F5: gather_terms --------------------------------------------------------- #
 def _fetcher(by_term: dict[str, list[dict]], delays: dict[str, float] | None = None):
     calls: list[str] = []

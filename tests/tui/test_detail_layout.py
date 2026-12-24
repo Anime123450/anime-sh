@@ -24,7 +24,7 @@ from anime_sh.tui import AnimeShApp, TuiServices
 from anime_sh.tui import coverart
 from anime_sh.tui.screens.detail import DetailScreen, series_line
 from anime_sh.tui.screens.sources import SourcesScreen
-from anime_sh.tui.widgets import SourceItem
+from anime_sh.tui.widgets import EpisodeGrid, SourceItem
 
 from .test_app import FakeLibrary, FakeMetadata, FakePlayback, FakeSearch, _anime, _make_app, _noop
 from .workers import wait_for_workers
@@ -91,7 +91,7 @@ async def test_wide_is_two_columns_and_the_top_survives_scrolling(layout, name):
         before = (cover.y, d.query_one("#topbar").region.y)
 
         await _walk_down(pilot, 40)
-        grid = d.query_one("#episodes", ListView)
+        grid = d.query_one("#episodes", EpisodeGrid)
         assert grid.index and grid.index >= 40
         assert d.query_one("#detail-body").scroll_y == 0
         assert d.scroll_y == 0

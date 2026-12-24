@@ -14,16 +14,37 @@ from textual.css.query import NoMatches
 from textual.widgets import Label, Static
 
 from anime_sh.domain.models import Anime, AnimeId, Audio, SourceOption, Title
+from anime_sh.tui.format import DISABLED, MUTED
 from anime_sh.tui.rows import Row, columns_for
 from anime_sh.tui.widgets import AnimeItem, EpisodeItem, SourceItem, _lit
 
 
 def test_unmarked_episode_uses_muted_theme_token():
-    markup = EpisodeItem._label(
-        number=2, watched=False, resume_s=0, available=True,
-        progress_pct=0, air_label=None, is_next=False,
-    )
-    assert "[$text-muted]○[/]" in markup
+    assert f"[{MUTED}]○[/]" in EpisodeItem(2.0).detail
+
+
+async def test_quiet_text_in_markup_is_as_quiet_as_in_the_stylesheet():
+    """Watched episodes were pure white: Textual reads the variable from markup
+    without its percentage."""
+
+    class _App(App):
+        CSS = "#muted { color: $text-muted; } #disabled { color: $text-disabled; }"
+
+        def compose(self):
+            yield Static("quiet", id="muted")
+            yield Static("quiet", id="disabled")
+            yield Static(f"[{MUTED}]quiet[/]")
+            yield Static(f"[{DISABLED}]quiet[/]")
+
+    app = _App()
+    async with app.run_test() as pilot:
+        for theme in app.available_themes:
+            app.theme = theme
+            await pilot.pause()
+            muted, disabled, *in_markup = [
+                str(next(iter(widget.render_line(0))).style.color)
+                for widget in app.query(Static)]
+            assert in_markup == [muted, disabled], theme
 
 
 def test_lit_keeps_brackets_literal():

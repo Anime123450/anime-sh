@@ -22,6 +22,7 @@ from anime_sh.tui import AnimeShApp, TuiServices
 from anime_sh.tui.cards import Shelf
 from anime_sh.tui.screens.detail import DetailScreen
 from anime_sh.tui.screens.watch_order import WatchOrderScreen
+from anime_sh.tui.widgets import EpisodeGrid
 
 from .test_app import FakeMetadata, FakePlayback, FakeSearch, FakeTracker, _anime, _noop
 from .test_first_minute import _running, _settle, library  # noqa: F401
@@ -48,8 +49,10 @@ class _Search(FakeSearch):
 
 
 def _cursor(app):
-    """The card or the row the next Enter would act on."""
+    """The card, the row or the episode the next Enter would act on."""
     focused = app.focused
+    if isinstance(focused, EpisodeGrid):
+        return focused.current
     if isinstance(focused, Shelf):
         return focused.cards[min(focused.index, len(focused.cards) - 1)]
     assert isinstance(focused, ListView), f"nothing selected: focus is on {focused!r}"
@@ -58,9 +61,13 @@ def _cursor(app):
 
 def _seen(app) -> bool:
     """Is all of it in the window, or as much as the window has room for?"""
-    card = _cursor(app)
-    region = window = card.region
-    for box in card.ancestors:
+    card, focused = _cursor(app), app.focused
+    if isinstance(focused, EpisodeGrid):
+        region, around = focused.cursor_region, focused.ancestors_with_self
+    else:
+        region, around = card.region, card.ancestors
+    window = region
+    for box in around:
         if box is app.screen:
             break
         window = window.intersection(box.region)
@@ -79,7 +86,7 @@ async def _press_all(app, pilot, keys=KEYS):
     return lost
 
 
-async def _fill(library):
+async def _fill(library):  # noqa: F811
     for n in range(1, 4):
         await library.mark_watched(_anime(n, f"Mine {n}"), 2)
 
@@ -110,11 +117,11 @@ async def test_no_key_in_a_long_episode_list_loses_the_cursor(library, size):  #
         await app.push_screen(DetailScreen(_anime(9, "Long Runner", eps=400)))
         await _settle(app, pilot)
         episodes = app.focused
-        assert isinstance(episodes, ListView)
+        assert isinstance(episodes, EpisodeGrid)
         assert await _press_all(app, pilot, KEYS[:-4]) == []
         await pilot.press("end")
         await _settle(app, pilot)
-        assert episodes.index == len(episodes.children) - 1
+        assert episodes.index == len(episodes.items) - 1
         await pilot.press("home")
         await _settle(app, pilot)
         assert episodes.index == 0
@@ -232,6 +239,22 @@ async def test_a_smaller_window_still_shows_the_cursor(library):  # noqa: F811
             assert _cursor(app) is card and _seen(app), size
 
 
+@pytest.mark.parametrize("layout", ["grid", "list"])
+async def test_a_smaller_window_still_shows_the_episode(library, layout, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(DetailScreen, "_configured_layout", staticmethod(lambda: layout))
+    async with _running(library, (160, 50), _Metadata()) as (app, pilot):
+        await app.push_screen(DetailScreen(_anime(9, "Long Runner", eps=60)))
+        await _settle(app, pilot)
+        await pilot.press("end")
+        await _settle(app, pilot)
+        episode = _cursor(app).number
+        for size in ((120, 30), (80, 24), (80, 14), (160, 50), (80, 14)):
+            await pilot.resize_terminal(*size)
+            await _settle(app, pilot)
+            await _settle(app, pilot)
+            assert _cursor(app).number == episode == 60 and _seen(app), size
+
+
 async def test_a_key_brings_back_the_episode_the_wheel_went_past(library):  # noqa: F811
     async with _running(library, (80, 24), _Metadata()) as (app, pilot):
         await app.push_screen(DetailScreen(_anime(9, "Long Runner", eps=200)))
@@ -254,7 +277,7 @@ async def test_a_key_brings_back_the_episode_the_wheel_went_past(library):  # no
 async def test_up_from_the_first_episode_goes_on_to_the_synopsis(library):  # noqa: F811
     """The window is too short for both, and only a mouse could reach it."""
     show = replace(_anime(9, "Long Story", eps=60), synopsis="A road to a far place. " * 40)
-    async with _running(library, (80, 14), _Metadata()) as (app, pilot):
+    async with _running(library, (60, 12), _Metadata()) as (app, pilot):
         await app.push_screen(DetailScreen(show))
         await _settle(app, pilot)
         page = app.screen.query_one("#detail-body")

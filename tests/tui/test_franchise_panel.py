@@ -22,7 +22,7 @@ from anime_sh.domain.models import Anime, AnimeId, Format
 from anime_sh.tui import AnimeShApp, TuiServices
 from anime_sh.tui.franchise_panel import FranchiseItem, FranchisePanel
 from anime_sh.tui.screens.detail import DetailScreen
-from anime_sh.tui.widgets import EpisodeItem
+from anime_sh.tui.widgets import EpisodeGrid
 
 from .test_app import FakeLibrary, FakeMetadata, FakePlayback, FakeSearch, _anime, _noop
 from .workers import wait_for_workers
@@ -115,11 +115,8 @@ async def test_franchise_panel_mounted_and_visible_in_wide():
 
 
 async def test_franchise_list_fills_left_column_without_scrolling():
-    """A maximised window has room for every entry: no ten-row cap, no scrollbar.
-
-    app.tcss caps every ListView at ten rows; the franchise list must opt out,
-    or a 12-entry franchise scrolls inside a short box over empty space.
-    """
+    """A maximised window has room for every entry. In a ten-row box a 12-entry
+    franchise scrolled over empty space."""
     shows = [_anime(i, f"Re:ZERO entry {i}", eps=12) for i in range(1, 13)]
     entries = tuple(
         FranchiseEntry(s, "season", True, EntryStatus.NOT_STARTED, 0, 12, is_current=(i == 4))
@@ -161,7 +158,7 @@ async def test_tab_toggles_focus_between_episodes_and_franchise():
     async with app.run_test(size=(190, 49)) as pilot:
         await pilot.pause()
         d = await _open_detail(app, pilot, s1)
-        ep_lv = d.query_one("#episodes", ListView)
+        ep_lv = d.query_one("#episodes", EpisodeGrid)
         fp_lv = d.query_one("#franchise-list", ListView)
 
         # Focus starts on episodes (or body)
@@ -249,7 +246,7 @@ async def test_w_on_episode_row_marks_up_to_that_number():
     async with app.run_test(size=(190, 49)) as pilot:
         await pilot.pause()
         d = await _open_detail(app, pilot, s1)
-        ep_lv = d.query_one("#episodes", ListView)
+        ep_lv = d.query_one("#episodes", EpisodeGrid)
         ep_lv.focus()
         ep_lv.index = 4  # episode 5
         await pilot.press("w")
@@ -277,8 +274,8 @@ async def test_service_none_or_failing_renders_without_error():
         d = await _open_detail(app, pilot, s1)
         assert d.has_class("-wide")
         # Screen renders fine, episodes list is present
-        ep_lv = d.query_one("#episodes", ListView)
-        assert len(ep_lv.children) == 25
+        ep_lv = d.query_one("#episodes", EpisodeGrid)
+        assert len(ep_lv.items) == 25
 
 
 async def test_franchise_rows_stay_one_line_with_progress_visible():
@@ -330,7 +327,7 @@ async def test_a_standalone_show_has_no_empty_franchise_panel():
         assert d.has_class("-wide")
         assert d.query_one("#detail-franchise", FranchisePanel).display is False
 
-        episodes = d.query_one("#episodes", ListView)
+        episodes = d.query_one("#episodes", EpisodeGrid)
         episodes.focus()
         await pilot.press("tab")
         await pilot.pause()

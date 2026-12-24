@@ -21,6 +21,7 @@ depends=(
   'python-pydantic'
   'python-pydantic-settings'
   'python-rich'
+  'python-sniffio'
   'python-typer'
   'mpv'
 )

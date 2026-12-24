@@ -479,6 +479,7 @@ class PlaybackService:
         # -- usually because the local copy is suspect.
         # Set by the composition root via set_local_source.
         self._local_path = None
+        self._on_disk = None
         self._resolvers = resolvers
         self._library = library
         # Optional de-obfuscating proxy for hostile CDNs (PNG-disguised segments).
@@ -566,7 +567,10 @@ class PlaybackService:
         finally:
             _ACTIVE.reset(token)
 
-    def set_local_source(self, local_path: "Callable[[Anime, float], object] | None") -> None:
+    def set_local_source(
+        self, local_path: "Callable[[Anime, float], object] | None",
+        on_disk: "Callable[[Anime, list[float]], set[float]] | None" = None,
+    ) -> None:
         """Late-bind "where is this episode on disk", which DownloadService owns.
 
         Late because DownloadService is built *from* this service, so the wiring
@@ -574,24 +578,25 @@ class PlaybackService:
         `set_on_event` exists.
         """
         self._local_path = local_path
+        self._on_disk = on_disk
 
-    def is_downloaded(self, anime: "Anime", episode_number: float) -> bool:
-        """Whether this episode is already on disk.
+    def downloaded(self, anime: "Anime", episodes: list[float]) -> set[float]:
+        """Which of these episodes are already on disk.
 
         Deliberately the same authority playback itself consults, so a screen
         cannot mark an episode as available offline while playback disagrees —
         those two answering differently is exactly how you get an episode shown
         as downloaded that then goes to the network anyway.
 
-        Best-effort: no binding, or an unreadable path, answers "no" rather than
-        raising. This decorates a list; it does not decide anything.
+        Best-effort: no binding, or an unreadable path, answers "none" rather
+        than raising. This decorates a list; it does not decide anything.
         """
-        if self._local_path is None:
-            return False
+        if self._on_disk is None:
+            return set()
         try:
-            return self._local_path(anime, episode_number) is not None
+            return self._on_disk(anime, episodes)
         except Exception:
-            return False
+            return set()
 
     def set_on_event(self, on_event: "Callable[[str], None] | None") -> None:
         """Late-bind the status hook — the CLI/TUI attach after construction."""
