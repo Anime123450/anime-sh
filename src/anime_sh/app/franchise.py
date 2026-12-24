@@ -432,7 +432,7 @@ class FranchiseService:
     # -- mark --------------------------------------------------------------- #
     async def mark_entry_watched(self, anime: Anime) -> int:
         """Mark every episode of one entry watched (seen elsewhere).
-        Returns how many episodes were recorded."""
+        Returns how many you had not watched yet."""
         total = _effective_total(anime)
         name = anime.title.preferred
         if anime.is_airing:

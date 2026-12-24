@@ -31,6 +31,7 @@ from textual.widgets import Input, Label, ListItem, ListView, Static
 from ...app.settings import SettingInfo, SettingsService
 from ..guard import guarded
 from ..themes import available
+from ..widgets import CursorList
 
 log = logging.getLogger(__name__)
 
@@ -190,14 +191,17 @@ class SettingsScreen(Screen):
         Binding("space", "activate_highlighted", "Change", show=False),
     ]
 
-    DEFAULT_CSS = """
+    # `CSS`, not `DEFAULT_CSS`: default rules always lose to app.tcss, and every
+    # line here about the list had.
+    CSS = """
     SettingsScreen { layout: vertical; }
     SettingsScreen #settings-title { height: 1; padding: 0 2; text-style: bold; }
     SettingsScreen #settings-tabs { height: 1; padding: 0 1; margin: 1 0 1 0; }
-    SettingsScreen #settings-list { height: 1fr; background: $background; }
-    SettingsScreen #settings-list > ListItem { background: $background; padding: 0 2; }
+    SettingsScreen #settings-list { height: 1fr; margin: 0; padding: 0 1;
+                                    background: $background; }
+    SettingsScreen #settings-list > ListItem { background: $background; padding: 0 2 0 1; }
     SettingsScreen #settings-list > ListItem.-header {
-        color: $text-muted; text-style: bold; padding: 1 1 0 1;
+        color: $text-muted; text-style: bold; padding: 1 1 0 0;
     }
     SettingsScreen #settings-list > ListItem.-highlight { background: $primary 40%; }
     SettingsScreen #settings-input { display: none; margin: 0 1; }
@@ -228,7 +232,7 @@ class SettingsScreen(Screen):
     def compose(self) -> ComposeResult:
         yield Static("Settings", id="settings-title")
         yield Static(id="settings-tabs")
-        yield ListView(id="settings-list")
+        yield CursorList(id="settings-list")
         yield Input(id="settings-input")
         yield Static(id="settings-detail")
         yield Static(_HINT, id="settings-hint")

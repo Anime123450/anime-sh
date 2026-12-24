@@ -1595,7 +1595,9 @@ async def _mark(query: str, episode: float | None, single: bool, force: bool,
         try:
             numbers = await c.library_service.mark_watched(
                 anime, episode, single=single,
-                tracker_progress=None if single or c.tracker is None else current or 0,
+                # Nothing to take back there if it is where AniList already was.
+                tracker_progress=(None if single or c.tracker is None or current == episode
+                                  else current or 0),
             )
         except AnimeShError as e:
             _print_failure(e)
@@ -1625,10 +1627,15 @@ async def _mark(query: str, episode: float | None, single: bool, force: bool,
             return
         # Report what was written, not what was asked for. The two used to be
         # allowed to differ, and the message believed the request.
+        name = escape(str(anime.title.preferred))
+        tail = " [dim](synced to AniList)[/]" if synced else ""
+        if not numbers:
+            upto = "" if single else "up to "
+            console.print(f"You have already watched {name} {upto}episode {episode:g}{tail}.")
+            return
         span = (f"episode {numbers[0]:g}" if len(numbers) == 1
                 else f"episodes {numbers[0]:g}–{numbers[-1]:g}")
-        tail = " [dim](synced to AniList)[/]" if synced else ""
-        console.print(f"[green]Marked[/] {escape(str(anime.title.preferred))} {span} watched{tail}.")
+        console.print(f"[green]Marked[/] {name} {span} watched{tail}.")
     finally:
         await c.aclose()
 
@@ -1649,24 +1656,14 @@ async def _trending(limit: int, as_json: bool) -> None:
     _print_anime_table("Trending", animes)
 
 
-def _current_season() -> Season:
-    m = date.today().month
-    if m in (12, 1, 2):
-        return Season.WINTER
-    if m in (3, 4, 5):
-        return Season.SPRING
-    if m in (6, 7, 8):
-        return Season.SUMMER
-    return Season.FALL
-
-
 async def _seasonal(season: str | None, year: int | None, as_json: bool) -> None:
+    current, this_year = Season.on(date.today())
     try:
-        s = Season(season.upper()) if season else _current_season()
+        s = Season(season.upper()) if season else current
     except ValueError:
         err.print(f"[red]Unknown season[/] {season!r} (winter|spring|summer|fall)")
         raise typer.Exit(code=1)
-    y = year or date.today().year
+    y = year or this_year
     c = build_container()
     try:
         animes = await c.metadata.seasonal(s, y)

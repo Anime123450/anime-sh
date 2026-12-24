@@ -25,7 +25,7 @@ from textual.widgets import Label, ListItem, ListView, LoadingIndicator, Static
 from ...domain.models import Anime, Audio, SourceOption
 from ..guard import guarded
 from ..shell import ActionBar, TopBar, spaced
-from ..widgets import SourceItem, source_columns, source_header
+from ..widgets import CursorList, SourceItem, source_columns, source_header
 
 
 def _title_key(title: str) -> str:
@@ -85,16 +85,16 @@ class SourcesScreen(Screen):
         #: new detail screen.
         self.pick = pick
 
-    # `CSS`, not `DEFAULT_CSS`: app.tcss caps every ListView at ten rows, and the
-    # picker should use the screen it has.
+    # `CSS`, not `DEFAULT_CSS`: app.tcss gives every ListView the height of its
+    # rows, default rules always lose to it, and the picker should use the screen
+    # it has.
     CSS = """
     SourcesScreen #sources-body { padding: 0 2; height: 1fr; }
     SourcesScreen #sources-status { width: 100%; color: $text-muted;
                                     margin: 0 0 1 0; }
     SourcesScreen #sources-head { width: 100%; height: 1; color: $text-muted;
                                   padding: 0 1 0 2; }
-    SourcesScreen #sources { width: 100%; height: 1fr; max-height: 100000;
-                             margin: 0; padding: 0; }
+    SourcesScreen #sources { width: 100%; height: 1fr; margin: 0; padding: 0; }
     SourcesScreen SourceItem { height: 1; }
     SourcesScreen SourceItem Static { height: 1; width: 1fr; }
     """
@@ -109,7 +109,7 @@ class SourcesScreen(Screen):
             yield LoadingIndicator(id="sources-loading")
             yield Static("", id="sources-status", markup=False)
             yield Static("", id="sources-head")
-            yield ListView(id="sources")
+            yield CursorList(id="sources")
         yield ActionBar(id="actionbar")
 
     def on_mount(self) -> None:

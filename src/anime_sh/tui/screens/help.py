@@ -15,6 +15,7 @@ overflowed and lost its own "press any key to close" off the bottom.
 
 from __future__ import annotations
 
+from textual import events
 from textual.app import ComposeResult
 from textual.containers import Center, Middle, VerticalScroll
 from textual.screen import ModalScreen
@@ -28,7 +29,8 @@ _HELP = """[b $background on $primary] ▶ anime-sh [/]  [dim]press any key to c
   [b $accent]Home[/] [b $accent]End[/]       first / last poster on this shelf
   [b $accent]g[/] [b $accent]G[/]            first / last shelf
   [b $accent]Tab[/] [b $accent]Shift+Tab[/]  next / previous shelf
-  [b $accent]1[/] [b $accent]2[/] [b $accent]3[/] [b $accent]4[/] [b $accent]5[/]  Continue · Airing today · Favourites · Season · Trending
+  [b $accent]PgUp[/] [b $accent]PgDn[/]      a windowful at a time
+  [b $accent]1[/] [b $accent]2[/] [b $accent]3[/] [b $accent]4[/] [b $accent]5[/]  that shelf, counting from the top
 
 [$primary]▍[/] [b]Act[/b]
   [b $accent]Enter[/]          play or open whatever is highlighted
@@ -49,6 +51,10 @@ _HELP = """[b $background on $primary] ▶ anime-sh [/]  [dim]press any key to c
 
 [dim]The large panel at the top always describes the poster under the cursor.
 Dimmed episodes have not aired yet.[/dim]"""
+
+
+#: What moves the sheet when it is taller than the window. Any other key closes it.
+_SCROLLING = frozenset({"up", "down", "pageup", "pagedown", "home", "end"})
 
 
 class HelpScreen(ModalScreen):
@@ -73,7 +79,21 @@ class HelpScreen(ModalScreen):
                 with VerticalScroll(id="help-scroll"):
                     yield Static(_HELP, id="help-box")
 
-    def on_key(self) -> None:
+    def on_resize(self) -> None:
+        self.call_after_refresh(self._say_if_there_is_more)
+
+    def _say_if_there_is_more(self) -> None:
+        """On the bottom edge, which is where the text is cut off."""
+        sheet = self.query_one("#help-scroll")
+        sheet.border_subtitle = "↑ ↓ for the rest" if sheet.max_scroll_y else ""
+
+    def on_key(self, event: events.Key) -> None:
+        if event.key in _SCROLLING and self.query_one("#help-scroll").max_scroll_y:
+            return
+        # The key is spent on closing the sheet. It used to go on to the page
+        # underneath as well: `?` and then `q` quit the app, and `f` favourited
+        # whatever happened to be behind the sheet.
+        event.stop()
         self.dismiss()
 
     def on_click(self) -> None:

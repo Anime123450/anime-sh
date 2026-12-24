@@ -266,30 +266,24 @@ Shelf:blur PosterCard.-on {
 ListView {
     background: $surface;
     height: auto;
-    max-height: 10;
     padding: 1 1;
     margin: 0 0 1 0;
 }
 
-/* My List groups run their full length; the page is the one thing that
-   scrolls. (A ten-row cap here gave each group its own scrollbar.) */
-MyListScreen #mylist-body > ListView {
-    max-height: 100000;
-}
+/* Every row reserves the marker's column, whether or not it is showing one, and
+   as a `blank` border: the same column, drawn as a space. The focused row only
+   swaps the glyph, `blank` for `thick`.
 
-/* Every row reserves the marker gutter, whether or not it is showing one — as
-   padding, not as a border. Painting the border only on the focused row made
-   that row one cell narrower than the rest, so the grid had to be cut to the
-   smaller of the two or the focused row clipped, and the width flipped back and
-   forth as focus moved.
+   Nothing else about a row may change when the cursor lands on it. Textual
+   answers a change of padding by laying out the whole screen again, every row of
+   it, and that was the lag on a long show: a fifth of a second for each press of
+   an arrow key at 400 episodes, twice that at 1,100.
 
-   Reserving it as an always-on border was the first attempt and was worse: with
-   a border on every row the focused one differed only in the *colour* of it, so
-   on a monochrome terminal nothing distinguished it at all. Padding gives back
-   the column without drawing anything, and the focused row swaps one cell of it
-   for a border — same width, and the marker is a shape again. */
+   `blank` and not a border in the background colour: then the focused row would
+   differ only in colour, and on a monochrome terminal not at all. */
 ListView > ListItem {
-    padding: 0 1 0 2;
+    padding: 0 1 0 1;
+    border-left: blank;
     background: $surface;
 }
 
@@ -332,25 +326,17 @@ ListView:focus {
 ListView:focus > ListItem.-highlight {
     background: $primary 40%;
     border-left: thick $accent;
-    padding: 0 1 0 1;
 }
 
 /* The default box is already one row, so dense has only its margin left to
    give. It keeps the focus bar — that is a state indicator, not decoration. */
 /* The `compact` episode layout. `_CELL_GAP` is not a gutter drawn between
-   cells — it is this padding, which is why closing the gap without closing the
-   padding clipped every episode number to its first digit. The two have to move
-   together, so the layout that narrows the cell narrows the padding here.
-
-   The focused row still trades a cell of padding for its border, exactly as the
-   default rows do, so switching layout never changes a row's width. */
+   cells — it is the row's padding, which is why closing the gap without closing
+   the padding clipped every episode number to its first digit. The two have to
+   move together, so the layout that narrows the cell narrows the padding here.
+   The marker's column stays. */
 #episodes.-compact > ListItem {
-    padding: 0 0 0 1;
-}
-
-#episodes.-compact:focus > ListItem.-highlight {
-    padding: 0 0 0 0;
-    border-left: thick $accent;
+    padding: 0;
 }
 
 #results-empty {
@@ -377,7 +363,6 @@ ListView:focus > ListItem.-highlight {
        One cell of right margin so it ends where the info card does. */
     padding: 0 0;
     margin: 0 1 1 0;
-    max-height: 24;
 }
 
 /* Every scrolling page uses the same one-cell bar in the page's own tones;

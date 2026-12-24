@@ -164,7 +164,7 @@ def lines(anime, width: int, *, resume_episode: float | None = None,
     # will not fit whole: a truncated proper noun is worse than an absent one.
     tags = list(anime.genres[:3])
     if facts_beside:
-        tags.insert(0, anime.format.value)
+        tags.insert(0, anime.format.label)
     elif anime.studio:
         if cell_len(" · ".join([*tags, anime.studio])) <= width:
             tags.append(anime.studio)

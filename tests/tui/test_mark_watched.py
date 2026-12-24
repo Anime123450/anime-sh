@@ -105,7 +105,7 @@ async def test_failed_write_does_not_say_marked():
         assert not any(m.startswith("Marked") for m in msgs)
 
 
-async def test_nothing_written_says_why_instead_of_marked():
+async def test_nothing_left_to_mark_says_so_instead_of_marked():
     lib = GatedLibrary(result="empty")
     lib.gate.set()
     app = await _open(lib)
@@ -114,7 +114,7 @@ async def test_nothing_written_says_why_instead_of_marked():
         d._mark_episodes_up_to(3)
         await wait_for_workers(app)
         msgs = _messages(app)
-        assert any(m.startswith("Nothing was saved") for m in msgs)
+        assert "You have already watched up to Episode 3." in msgs
         assert not any(m.startswith("Marked") for m in msgs)
 
 

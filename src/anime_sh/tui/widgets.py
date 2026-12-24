@@ -4,6 +4,10 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+from textual.binding import Binding
+from textual.containers import VerticalScroll
+from textual.screen import Screen
+from textual.widget import Widget
 from textual.widgets import Label, ListItem, ListView, Static
 
 from ..domain.models import Anime
@@ -54,15 +58,150 @@ class AnimeItem(ListItem):
         self._label.update(render(self._row, self._cols))
 
 
-class EpisodeGrid(ListView):
-    """A ListView laid out as a grid, whose cursor moves like one.
+class Page(VerticalScroll, can_focus=False, inherit_bindings=False):
+    """The part of a screen that scrolls.
+
+    It never takes the keyboard. It has no cursor to show for it: a click on a
+    heading used to leave the arrow keys with nothing selected to move.
+    """
+
+
+def page_from(tops: list[int], here: int, step: int, room: int) -> int:
+    """Which row is a windowful up or down from ``here``.
+
+    ``tops`` is where each row starts, from the top. It is always another row if
+    there is one, and the row you left stays in the window when it can.
+    """
+    last = len(tops) - 1 if step > 0 else 0
+    there = here
+    while there != last and (
+        there == here or abs(tops[there + step] - tops[here]) < room
+    ):
+        there += step
+    return there
+
+
+class CursorList(ListView):
+    """A list where every key that moves you moves the cursor.
+
+    Textual's own moves it with the arrows, and lets Page Up, Page Down, Home
+    and End scroll the page out from under it. Enter then opened a row you could
+    not see, and the next arrow threw the page back to where you had been.
+
+    With nowhere left for the cursor to go, the key does move the page. That is
+    the way to whatever is above the first row or below the last: on the page of
+    a show, the rest of a synopsis the window is too short for.
+    """
+
+    BINDINGS = [
+        Binding("j", "cursor_down", show=False),
+        Binding("k", "cursor_up", show=False),
+        Binding("pagedown", "cursor_page(1)", show=False),
+        Binding("pageup", "cursor_page(-1)", show=False),
+        Binding("home,g", "cursor_edge(0)", show=False),
+        Binding("end,G", "cursor_edge(-1)", show=False),
+    ]
+
+    _seat: tuple[ListItem, int, int] | None = None
+
+    def on_mount(self) -> None:
+        self.screen.screen_layout_refresh_signal.subscribe(self, self._stay_in_window)
+
+    def on_focus(self) -> None:
+        self._stay_in_window()
+
+    def window(self) -> Widget:
+        """Whichever it is that scrolls.
+
+        A long list does it itself. A group on My List grows to its full length
+        and leaves it to the page.
+        """
+        return next((w for w in self.ancestors_with_self
+                     if isinstance(w, Widget) and w.max_scroll_y), self)
+
+    def _stay_in_window(self, _screen: Screen | None = None) -> None:
+        """A smaller window, or fewer columns, keeps the row under the cursor.
+
+        Only those. The mouse wheel is for looking: on a show's page it must not
+        change which episode Enter plays.
+        """
+        row, window = self.highlighted_child, self.window()
+        if row is None or not (window is self or self.screen.focused is self):
+            return
+        was, self._seat = self._seat, (
+            row, window.size.height,
+            row.virtual_region.y + (0 if window is self else self.virtual_region.y))
+        if was is not None and was[0] is row and was != self._seat:
+            window.scroll_to_widget(row, animate=False, immediate=True)
+
+    def rows(self) -> list[ListItem]:
+        """Every row the cursor can be on, from the top."""
+        return [row for row in self.children if not row.disabled]
+
+    def in_line(self) -> list[ListItem]:
+        """The rows Up and Down pass through from here."""
+        return self.rows()
+
+    def here(self) -> ListItem | None:
+        """The row under the cursor."""
+        return self.highlighted_child
+
+    def go_to(self, row: ListItem) -> None:
+        there = row.parent
+        there.index = there.children.index(row)
+        self.screen.set_focus(there, scroll_visible=False)
+        if row is self.rows()[0]:
+            # What is above it comes back too. The row goes last, so in a window
+            # too short for both it is the row you get.
+            self.window().scroll_to(y=0, animate=False, immediate=True)
+        row.scroll_visible(animate=False, immediate=True)
+
+    def _move(self, rows: list[ListItem], to: int, step: int, edge: bool = False) -> None:
+        """The cursor to ``rows[to]``, or the page along if it is there already."""
+        if rows:
+            row, seen = rows[to], self.window().region
+            # There already, but the mouse wheel has gone past it: back to it.
+            passed = (row.region.y < seen.y if step < 0
+                      else row.region.bottom > seen.bottom)
+            if passed or row is not self.here():
+                self.go_to(row)
+                return
+        for box in self.ancestors_with_self:
+            if isinstance(box, Widget) and box.allow_vertical_scroll and (
+                box.scroll_y < box.max_scroll_y if step > 0 else box.scroll_y > 0
+            ):
+                far = box.max_scroll_y if edge else box.size.height
+                box.scroll_relative(y=step * far, animate=False)
+                return
+
+    def action_cursor_down(self) -> None:
+        self._along(1)
+
+    def action_cursor_up(self) -> None:
+        self._along(-1)
+
+    def _along(self, step: int) -> None:
+        # Clamped, not wrapped: wrapping throws the cursor from one end of a long
+        # show to the other instead of moving it a step.
+        rows, here = self.in_line(), self.here()
+        to = rows.index(here) + step if here in rows else 0
+        self._move(rows, max(0, min(to, len(rows) - 1)), step)
+
+    def action_cursor_edge(self, end: int) -> None:
+        self._move(self.rows(), end, 1 if end else -1, edge=True)
+
+    def action_cursor_page(self, step: int) -> None:
+        rows, here = self.in_line(), self.here()
+        to = page_from([row.region.y for row in rows], rows.index(here), step,
+                       self.window().size.height) if here in rows else 0
+        self._move(rows, to, step)
+
+
+class EpisodeGrid(CursorList):
+    """A list laid out as a grid, whose cursor moves like one.
 
     A ListView cursor is linear, so Down goes to the next *item* — which, once
     the items are tiled into columns, reads as moving one cell to the right.
-    Overriding the cursor actions here rather than binding Up/Down on the screen
-    is what actually works: the focused widget's own bindings are consulted
-    before the screen's, so a screen-level Down never fires while the list has
-    focus. (Verified the hard way — the screen binding moved the cursor by one.)
 
     `columns` is set by whoever sizes the grid; 1 keeps this behaving exactly
     like an ordinary list until then.
@@ -70,19 +209,13 @@ class EpisodeGrid(ListView):
 
     columns = 1
 
-    def _step(self, delta: int) -> None:
-        count = len(self.children)
-        if not count or self.index is None:
-            return
-        # Clamped, not wrapped: in a grid, wrapping throws the cursor corner to
-        # corner instead of moving it a step.
-        self.index = max(0, min(count - 1, self.index + delta))
-
-    def action_cursor_down(self) -> None:
-        self._step(self.columns)
-
-    def action_cursor_up(self) -> None:
-        self._step(-self.columns)
+    def in_line(self) -> list[ListItem]:
+        cells = list(self.children)
+        if not cells or self.index is None:
+            return cells
+        line = cells[self.index % self.columns::self.columns]
+        # The last row is often short. Down lands on its last episode.
+        return line if (len(cells) - 1) // self.columns < len(line) else [*line, cells[-1]]
 
 
 class EpisodeItem(ListItem):

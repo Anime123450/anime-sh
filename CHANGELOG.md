@@ -29,6 +29,11 @@ All notable changes to anime-sh. Format loosely follows Keep a Changelog.
   it does that when the list would explain something.
 - **With nothing on the go, the app opens on Trending.** It opened on Airing
   today, which for a newcomer was a row of names they had never heard of.
+- **`1` to `5` count the shelves you can see**, from the top. An empty shelf is
+  hidden but used to keep its number, so on a first launch `1` and `3` did
+  nothing.
+- **Marking what you have already watched says so** instead of "Marked". With
+  `--json`, `marked` lists the episodes that changed rather than all of them.
 
 ### Fixed
 - **"demon slayer" plays Demon Slayer.** It played Onigiri, a 2016 short with that
@@ -47,6 +52,18 @@ All notable changes to anime-sh. Format loosely follows Keep a Changelog.
   for the words, which could be one you never touched.
 - **Marking keeps the dates of episodes you really watched**, and is saved in one
   step instead of one per episode.
+- **"This season" is the one on the air.** In December, March, June and September
+  it was the next one, whose 20 most popular shows had not begun.
+- **The cursor stays where you can see it.** Page Up, Page Down, Home and End
+  scrolled the page and left the cursor behind, so Enter opened something that was
+  not on screen. Now they move the cursor, in every list. On the home page it also
+  follows the mouse wheel, one click selects the card you clicked, and adding a
+  favourite no longer pushes the shelf you are on out of the window.
+- **Arrow keys keep up on a long show.** Every press laid out every episode again.
+- **Settings and "Seasons & related" use the whole window.** Both lists stopped at
+  ten lines, however tall it was.
+- **The key that closes the help does only that.** `?` and then `q` quit the app.
+  In a short window the help now scrolls, and says so.
 - While searching, the panel at the top describes the first result rather than
   the last show you looked at. A show with no announced length lists the episodes
   that have aired straight away. Internal warnings stay out of the terminal.

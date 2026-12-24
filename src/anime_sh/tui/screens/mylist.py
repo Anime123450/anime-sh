@@ -12,14 +12,14 @@ from dataclasses import replace
 
 from textual import work
 from textual.app import ComposeResult
-from textual.containers import VerticalScroll
+from textual.binding import Binding
 from textual.screen import Screen
-from textual.widgets import Label, ListView, LoadingIndicator
+from textual.widgets import Label, ListItem, ListView, LoadingIndicator
 
 from ..guard import guarded
 from ..rows import GAP, Row, columns_for, title_target
 from ..shell import ActionBar, TopBar, spaced
-from ..widgets import AnimeItem
+from ..widgets import AnimeItem, CursorList, Page
 from .detail import DetailScreen
 
 log = logging.getLogger(__name__)
@@ -32,26 +32,54 @@ _LABEL = {
 }
 
 
-class _Group(ListView):
-    """One status group. Up and down run off its ends into the next group.
+class _Group(CursorList):
+    """One status group. Every key runs off its ends into the next group.
 
     Each group was its own ten-row box with its own scrollbar, and the cursor
     stopped dead at the bottom of one: reaching Planning meant knowing to press
     Tab. Now the groups grow to their full length, the page is the only thing
-    that scrolls, and the arrows walk straight through.
+    that scrolls, and the cursor walks straight through: one list, one cursor.
     """
 
-    def action_cursor_down(self) -> None:
-        if self.index is not None and self.index >= len(self.children) - 1:
-            self.screen.step_group(self, +1)
-            return
-        super().action_cursor_down()
+    BINDINGS = [
+        Binding("tab", "next_group(1)", show=False),
+        Binding("shift+tab", "next_group(-1)", show=False),
+    ]
 
-    def action_cursor_up(self) -> None:
-        if not self.index:
-            self.screen.step_group(self, -1)
-            return
-        super().action_cursor_up()
+    def __init__(self, heading: Label) -> None:
+        super().__init__()
+        self.heading = heading
+
+    def _groups(self) -> list[_Group]:
+        return [w for w in self.parent.children if isinstance(w, _Group)]
+
+    def rows(self) -> list[ListItem]:
+        return [row for group in self._groups() for row in group.children]
+
+    def here(self) -> ListItem | None:
+        return next((row for group in self._groups()
+                     if (row := group.highlighted_child)), None)
+
+    def watch_index(self, old_index: int | None, new_index: int | None) -> None:
+        super().watch_index(old_index, new_index)
+        if new_index is not None:
+            for group in self._groups():
+                if group is not self:
+                    group.index = None
+
+    def go_to(self, row: ListItem, *, top: bool = False) -> None:
+        super().go_to(row)
+        group = row.parent
+        if row is group.children[0]:
+            # The first row brings the group's name with it. The row goes last,
+            # so in a window too short for both it is the row you get.
+            group.heading.scroll_visible(animate=False, top=top, immediate=True)
+            row.scroll_visible(animate=False, immediate=True)
+
+    def action_next_group(self, step: int) -> None:
+        groups = self._groups()
+        there = groups[(groups.index(self) + step) % len(groups)]
+        self.go_to(there.children[0], top=True)
 
 
 class MyListScreen(Screen):
@@ -63,7 +91,7 @@ class MyListScreen(Screen):
 
     def compose(self) -> ComposeResult:
         yield TopBar(id="topbar")
-        with VerticalScroll(id="mylist-body"):
+        with Page(id="mylist-body"):
             yield LoadingIndicator(id="mylist-loading")
         yield ActionBar(id="actionbar")
 
@@ -92,7 +120,7 @@ class MyListScreen(Screen):
             self.query_one("#mylist-loading").remove()
         except Exception as e:
             log.debug("could not remove My List loading indicator: %s", e)
-        body = self.query_one("#mylist-body", VerticalScroll)
+        body = self.query_one("#mylist-body", Page)
         if not entries:
             await body.mount(Label("[dim]Your list is empty.[/dim]"))
             return
@@ -104,17 +132,15 @@ class MyListScreen(Screen):
         ]
         for status in order:
             rows = groups[status]
-            await body.mount(
-                Label(
-                    f"{spaced(_LABEL.get(status, status.title()))}  {len(rows)}",
-                    # `shelf-label`, not the renamed-away `section`: these came
-                    # out as unstyled body text, indistinguishable from the rows
-                    # they were meant to be grouping.
-                    classes="shelf-label",
-                )
+            heading = Label(
+                f"{spaced(_LABEL.get(status, status.title()))}  {len(rows)}",
+                # `shelf-label`, not the renamed-away `section`: these came
+                # out as unstyled body text, indistinguishable from the rows
+                # they were meant to be grouping.
+                classes="shelf-label",
             )
-            lv = _Group()
-            await body.mount(lv)
+            lv = _Group(heading)
+            await body.mount(heading, lv)
             built = []
             for e in rows:
                 total = e.anime.episode_count
@@ -147,20 +173,7 @@ class MyListScreen(Screen):
         # did nothing until Tab found a list.
         with contextlib.suppress(Exception):
             first = self.query(_Group).first()
-            first.index = 0
-            first.focus()
-
-    def step_group(self, group: _Group, step: int) -> None:
-        groups = list(self.query(_Group))
-        i = groups.index(group) + step
-        if not 0 <= i < len(groups):
-            if step < 0:
-                # Up from the very first row: show the heading above it too.
-                self.query_one("#mylist-body", VerticalScroll).scroll_home(animate=False)
-            return
-        nxt = groups[i]
-        nxt.index = 0 if step > 0 else len(nxt.children) - 1
-        nxt.focus()
+            first.go_to(first.children[0])
 
     def on_list_view_selected(self, event: ListView.Selected) -> None:
         item = event.item

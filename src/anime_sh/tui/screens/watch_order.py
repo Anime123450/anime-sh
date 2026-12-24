@@ -4,13 +4,13 @@ from __future__ import annotations
 
 from textual import work
 from textual.app import ComposeResult
-from textual.containers import VerticalScroll
 from textual.screen import Screen
 from textual.widgets import Label, ListItem, ListView, LoadingIndicator, Static
 
 from ...domain.models import Anime
 from ..guard import guarded
 from ..shell import ActionBar, TopBar, spaced
+from ..widgets import CursorList, Page
 
 
 def _year_key(anime: Anime) -> tuple[int, str]:
@@ -102,7 +102,7 @@ class WatchOrderScreen(Screen):
 
     def compose(self) -> ComposeResult:
         yield TopBar(id="topbar")
-        with VerticalScroll(id="watch-order-body"):
+        with Page(id="watch-order-body"):
             yield Label(spaced("Seasons & related"), classes="shelf-label")
             yield Static(
                 "Direct AniList links only. Prequels/sequels are ordered around "
@@ -113,7 +113,7 @@ class WatchOrderScreen(Screen):
             )
             yield LoadingIndicator(id="watch-order-loading")
             yield Static("Loading related entries…", id="watch-order-status", markup=False)
-            yield ListView(id="watch-order-list")
+            yield CursorList(id="watch-order-list")
         yield ActionBar(id="actionbar")
 
     def on_mount(self) -> None:

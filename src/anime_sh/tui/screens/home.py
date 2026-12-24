@@ -29,11 +29,12 @@ import asyncio
 import contextlib
 import time
 from datetime import date, datetime, timedelta, timezone
+from typing import NamedTuple
 
 from textual import work
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Container, Horizontal, VerticalScroll
+from textual.containers import Container, Horizontal
 from textual.screen import Screen
 from textual.widgets import Input, Label, Static
 
@@ -70,24 +71,13 @@ from ..shell import (
     empty_state,
     spaced,
 )
+from ..widgets import Page, page_from
 from .detail import DetailScreen
 
 #: Search results are a shelf like any other for layout purposes, but they are
 #: not a *destination* — there is no numbered key for them, because you get
 #: there by typing rather than by choosing.
 _RESULTS_SECTION = Section("Results", "#results", "#sec-results")
-
-
-def _current_season() -> tuple[Season, int]:
-    today = date.today()
-    m = today.month
-    if m in (12, 1, 2):
-        return Season.WINTER, today.year + (1 if m == 12 else 0)
-    if m in (3, 4, 5):
-        return Season.SPRING, today.year
-    if m in (6, 7, 8):
-        return Season.SUMMER, today.year
-    return Season.FALL, today.year
 
 
 def _schedule_is_stale(anime, now: datetime) -> bool:
@@ -135,6 +125,15 @@ def _cells(markup: str) -> int:
                 for line in markup.splitlines()), default=0)
 
 
+class _Seat(NamedTuple):
+    """Where the card under the cursor was, the last time anybody looked."""
+
+    row: tuple[str | None, int]  #: which shelf, and which row of it
+    y: int  #: down the page
+    window: int  #: rows of the page there is room for
+    scroll: float
+
+
 class HomeScreen(Screen):
     #: Nothing has the keyboard until a shelf arrives to take it. Left to itself
     #: Textual gives it to the first thing that accepts it, the hidden search
@@ -162,11 +161,9 @@ class HomeScreen(Screen):
         Binding("r", "reload", "Reload this page"),
         Binding("g", "first_section", show=False),
         Binding("G", "last_section", show=False),
-        Binding("1", "jump('#continue')", "Go to Continue watching", show=False),
-        Binding("2", "jump('#airing')", "Go to Airing today", show=False),
-        Binding("3", "jump('#favorites')", "Go to Favourites", show=False),
-        Binding("4", "jump('#seasonal')", "Go to This season", show=False),
-        Binding("5", "jump('#trending')", "Go to Trending", show=False),
+        Binding("pagedown", "page(1)", show=False),
+        Binding("pageup", "page(-1)", show=False),
+        *(Binding(str(n), f"jump({n})", show=False) for n in range(1, len(SECTIONS) + 1)),
     ]
 
     #: A poster's width in the hero, by band. The hero's art is the one image on
@@ -228,7 +225,7 @@ class HomeScreen(Screen):
             yield Static("", id="hero-text")
             yield Static("", id="hero-facts")
             yield Container(id="hero-banner")
-        with VerticalScroll(id="body"):
+        with Page(id="body"):
             for sec in (*SECTIONS, _RESULTS_SECTION):
                 yield Label(spaced(sec.label), classes="shelf-label",
                             id=sec.head_id.lstrip("#"))
@@ -267,6 +264,9 @@ class HomeScreen(Screen):
         self._focus_claimed: str | None = None
         #: Which card the cursor was put on there. Anywhere else, someone moved it.
         self._claimed_index = 0
+        self._page = self.query_one("#body", Page)
+        self._seat: _Seat | None = None
+        self.screen_layout_refresh_signal.subscribe(self, self._keep_place)
         #: The shelves from top to bottom.
         self._order = SECTIONS
         #: Nothing on the go, which includes everyone's first look.
@@ -609,15 +609,16 @@ class HomeScreen(Screen):
 
     def _current_card(self) -> PosterCard | None:
         shelf = self._focused_shelf()
-        if shelf is None:
-            return None
-        cards = shelf.cards
-        if not cards:
-            return None
-        return cards[min(shelf.index, len(cards) - 1)]
+        return shelf.current if shelf else None
 
     def on_shelf_moved(self, event: Shelf.Moved) -> None:
         """The cursor landed on a card: the hero becomes that show."""
+        if event.by_mouse:
+            # The page holds still under the mouse. It used to jump to the shelf
+            # you pressed on, and the click landed on whatever came past.
+            self._seat = self._seat_of(event.shelf)
+        elif event.shelf is self._focused_shelf():
+            self._show_card(event.shelf)
         self._paint_hero(event.card)
         self._paint_shell()
         self._relabel(event.shelf)
@@ -994,16 +995,135 @@ class HomeScreen(Screen):
                     out.append(shelf)
         return out
 
+    # One rule for all of it: the card under the cursor is in the window. Move the
+    # cursor and the page comes along; scroll the page and the cursor does. The
+    # panel at the top describes that card, so with the cursor out of sight it
+    # described nothing you could see, and the next key acted on it.
+
+    def _go_to(self, shelf: Shelf) -> None:
+        """Put the cursor on a shelf, and the shelf at the top under its name.
+
+        Its name, not just the shelf: scrolling to the shelf alone puts its
+        heading one row above the window, so the shelf you have just jumped to
+        is the one shelf on screen that does not say what it is.
+        """
+        self.set_focus(shelf, scroll_visible=False)
+        self._scroll_to(self._heading(shelf), top=True)
+        self._show_card(shelf)
+
+    def _heading(self, shelf: Shelf) -> Label:
+        return self.query_one(next(s.head_id for s in (*SECTIONS, _RESULTS_SECTION)
+                                   if s.list_id == f"#{shelf.id}"), Label)
+
+    def _scroll_to(self, widget, *, top: bool = False) -> bool:
+        # Now, not after the next refresh. Textual measures a scroll when it is
+        # asked for, so of two that are waiting, the second is measured from a
+        # page the first has yet to move.
+        return self._page.scroll_to_widget(widget, animate=False, top=top, immediate=True)
+
+    def _show_card(self, shelf: Shelf) -> None:
+        """Move the page just far enough to show the card under the cursor."""
+        card = shelf.current
+        if card is None:
+            return
+        if self._scroll_to(card) and shelf.row == 0:
+            # Back at the top of a shelf, its name comes back too. The card goes
+            # last, so in a window too short for both it is the card you get.
+            self._scroll_to(self._heading(shelf))
+            self._scroll_to(card)
+        self._seat = self._seat_of(shelf)
+
+    def _down_the_page(self, shelf: Shelf, card: PosterCard) -> int:
+        return shelf.virtual_region.y + card.virtual_region.y
+
+    def _seat_of(self, shelf: Shelf) -> _Seat | None:
+        """Where the card under the cursor is, or None before it has a place."""
+        card = shelf.current
+        if card is None or not card.virtual_region:
+            return None
+        return _Seat((shelf.id, shelf.row), self._down_the_page(shelf, card),
+                     self._page.size.height, self._page.scroll_y)
+
+    def _keep_place(self, _screen=None) -> None:
+        """Hold the card under the cursor in the window, whatever has moved."""
+        shelf = self._focused_shelf()
+        was, now = self._seat, self._seat_of(shelf) if shelf else None
+        if now is None or now == was:
+            return
+        if was is None or was.row != now.row:
+            self._show_card(shelf)
+        elif (was.y, was.window) != (now.y, now.window):
+            # The page changed around it. Your first favourite puts a shelf
+            # above, your last takes one away: the card stays where you are
+            # looking and the rest moves. `f` on This Season used to push This
+            # Season off the bottom of the window.
+            self._page.scroll_to(y=was.scroll + now.y - was.y,
+                                 animate=False, immediate=True)
+            self._show_card(shelf)
+        else:
+            self._follow_page(shelf)
+
+    def _stops(self) -> list[tuple[Shelf, int]]:
+        """Every row up and down can reach, from the top, and the card there."""
+        stops: list[tuple[Shelf, int]] = []
+        for shelf in self._shelves():
+            last = len(shelf.cards) - 1
+            at = min(shelf.index, last)
+            if cols := shelf.columns:
+                stops += [(shelf, min(i, last))
+                          for i in range(at % cols, (last // cols + 1) * cols, cols)]
+            else:
+                stops.append((shelf, at))
+        return stops
+
+    def _follow_page(self, shelf: Shelf) -> None:
+        """The page was scrolled by hand: the cursor goes with it.
+
+        Once most of its card is gone, and to the nearest row that shows best.
+        """
+        window = self._page.region
+        stops = self._stops()
+
+        def showing(n: int) -> int:
+            row, i = stops[n]
+            return row.cards[i].region.intersection(window).height
+
+        here = next((n for n, (row, i) in enumerate(stops)
+                     if row is shelf and row.cards[i] is shelf.current), None)
+        if here is not None and showing(here) * 2 < shelf.current.region.height:
+            best = max(range(len(stops)), key=lambda n: (showing(n), -abs(n - here)))
+            shelf, i = stops[best]
+            self.set_focus(shelf, scroll_visible=False)
+            shelf.point_at(i)
+        self._seat = self._seat_of(shelf)
+
+    def action_page(self, step: int) -> None:
+        """Page Up and Page Down: the next windowful, with the cursor in it."""
+        shelf, stops = self._focused_shelf(), self._stops()
+        here = next((n for n, (row, i) in enumerate(stops)
+                     if row is shelf and row.cards[i] is shelf.current), None)
+        if here is None:
+            self._cycle_section(step)
+            return
+        tops = [self._down_the_page(row, row.cards[i]) for row, i in stops]
+        there = page_from(tops, here, step, self._page.size.height)
+        row, i = stops[there]
+        if row is not shelf:
+            self._go_to(row)
+            return
+        self._page.scroll_to(y=self._page.scroll_y + tops[there] - tops[here],
+                             animate=False, immediate=True)
+        shelf.index = i
+
     def _cycle_section(self, step: int) -> None:
         shelves = self._shelves()
         if not shelves:
             return
         current = self._focused_shelf()
         if current not in shelves:
-            shelves[0].focus(scroll_visible=False)
+            self._go_to(shelves[0])
             return
-        i = (shelves.index(current) + step) % len(shelves)
-        shelves[i].focus(scroll_visible=False)
+        self._go_to(shelves[(shelves.index(current) + step) % len(shelves)])
 
     def action_next_section(self) -> None:
         self._cycle_section(1)
@@ -1013,51 +1133,32 @@ class HomeScreen(Screen):
 
     def action_first_section(self) -> None:
         if shelves := self._shelves():
-            shelves[0].focus(scroll_visible=False)
+            self._go_to(shelves[0])
 
     def action_last_section(self) -> None:
         if shelves := self._shelves():
-            shelves[-1].focus(scroll_visible=False)
+            self._go_to(shelves[-1])
 
-    def action_jump(self, list_id: str) -> None:
-        """Go straight to a shelf by its number key.
+    def action_jump(self, number: int) -> None:
+        """Go to a shelf by its place on the page, counting from the top.
 
-        A no-op when that shelf is empty, rather than focusing it: an empty
-        shelf is hidden, and focus on a hidden widget is focus nowhere.
+        As you see them, because nothing on the page numbers them. Each shelf
+        used to own a digit, and an empty shelf is hidden: on a first launch
+        `1` and `3` did nothing, and `2` went to the bottom row.
         """
-        with contextlib.suppress(Exception):
-            shelf = self.query_one(list_id, Shelf)
-            if shelf.display and shelf.cards:
-                shelf.focus(scroll_visible=False)
+        shelves = self._shelves()
+        if number <= len(shelves):
+            self._go_to(shelves[number - 1])
 
     def on_shelf_exited(self, event: Shelf.Exited) -> None:
         """Up and down leave a shelf for its neighbour."""
         self._cycle_section(event.delta)
 
     def on_descendant_focus(self, event) -> None:
-        shelf = self._focused_shelf()
-        if shelf is not None:
-            self._scroll_to_shelf(shelf)
+        if self._focused_shelf() is not None:
+            self._keep_place()
             self._paint_hero()
         self._paint_shell()
-
-    def _scroll_to_shelf(self, shelf: Shelf) -> None:
-        """Bring a shelf and its own label into view together.
-
-        The label, not just the shelf: scrolling to the shelf alone puts its
-        heading one row above the viewport, so the shelf you have just jumped to
-        is the one shelf on screen that does not say what it is.
-        """
-        head = next((s.head_id for s in (*SECTIONS, _RESULTS_SECTION)
-                     if s.list_id == f"#{shelf.id}"), None)
-        target = shelf
-        if head:
-            with contextlib.suppress(Exception):
-                target = self.query_one(head)
-        with contextlib.suppress(Exception):
-            self.query_one("#body", VerticalScroll).scroll_to_widget(
-                target, animate=False, top=True
-            )
 
     def _adopt_focus(self) -> None:
         """Put the cursor on the first shelf that has cards, once.
@@ -1088,7 +1189,7 @@ class HomeScreen(Screen):
                 return
         self._focus_claimed = shelves[0].id
         self._claimed_index = shelves[0].index
-        shelves[0].focus(scroll_visible=False)
+        self._go_to(shelves[0])
         # After the refresh, not now: focus lands before Textual has laid the
         # cards out, so the hero would be drawn from a shelf that does not yet
         # report a cursor.
@@ -1182,6 +1283,10 @@ class HomeScreen(Screen):
         with contextlib.suppress(Exception):
             if shelf.cards and shelf.index > 0:
                 keep = shelf.cards[max(0, min(len(shelf.cards) - 1, shelf.index))].anime.id.anilist
+        if not built and shelf is self._focused_shelf():
+            # Before it goes. Left to Textual, the next shelf is centred in the
+            # window, which on a short one cuts off its heading.
+            self._cycle_section(1)
         await shelf.remove_children()
         if not built:
             head.display = False
@@ -1534,7 +1639,7 @@ class HomeScreen(Screen):
     @work(exclusive=True, group="seasonal")
     @guarded("Couldn't load this season")
     async def _load_seasonal(self) -> None:
-        season, year = _current_season()
+        season, year = Season.on(date.today())
         sec = SECTIONS[3]
         try:
             animes = await self.app.services.metadata.seasonal(season, year)
@@ -1590,7 +1695,7 @@ class HomeScreen(Screen):
         self._toggle_results(False)
         self._paint_shell()
         if shelves := self._shelves():
-            shelves[0].focus(scroll_visible=False)
+            self._go_to(shelves[0])
 
     def on_input_changed(self, event: Input.Changed) -> None:
         if self._debounce is not None:
@@ -1650,7 +1755,7 @@ class HomeScreen(Screen):
         with contextlib.suppress(Exception):
             results = self.query_one("#results", Shelf)
             if results.display and results.cards:
-                results.focus(scroll_visible=False)
+                self._go_to(results)
 
     def _toggle_results(self, on: bool) -> None:
         """Swap the browse shelves for the results shelf, or back.

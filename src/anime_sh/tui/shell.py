@@ -47,9 +47,8 @@ class Section:
     head_id: str  #: that shelf's heading Label
 
 
-#: Ordered by what you most likely came for, and numbered in that order by the
-#: digit keys. Continue Watching is the reason the app exists; Trending is where
-#: you land when the library is empty.
+#: Ordered by what you most likely came for. Continue Watching is the reason the
+#: app exists; Trending is where you land when the library is empty.
 SECTIONS: tuple[Section, ...] = (
     Section("Continue", "#continue", "#sec-continue"),
     Section("Airing today", "#airing", "#sec-airing"),

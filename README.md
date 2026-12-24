@@ -383,7 +383,7 @@ your shows.
 | ⤒ | <kbd>Home</kbd> / <kbd>End</kbd> | first / last poster on this shelf |
 | ⤓ | <kbd>g</kbd> / <kbd>G</kbd> | first / last shelf |
 | ↹ | <kbd>Tab</kbd> / <kbd>Shift</kbd>+<kbd>Tab</kbd> | next / previous shelf |
-| 🔢 | <kbd>1</kbd> … <kbd>5</kbd> | Continue · Airing today · Favourites · This Season · Trending |
+| 🔢 | <kbd>1</kbd> … <kbd>5</kbd> | that shelf, counting from the top |
 | ▶️ | <kbd>Enter</kbd> | open a show, or play the highlighted episode |
 | 🔎 | <kbd>/</kbd> | search |
 | ↩️ | <kbd>Esc</kbd> | clear the search, or go back |
