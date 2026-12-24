@@ -79,10 +79,30 @@ async def test_a_later_success_clears_the_missing_mark(_net):
     assert not cover_known_missing("https://x/c.jpg")
 
 
+async def test_posters_fetched_together_share_a_client(_net, monkeypatch):
+    # A client each was a connection each, to the same host: 40 posters took over
+    # three seconds, and the app was frozen for most of it.
+    asked, made = [], []
+    _net(lambda req: asked.append(req.url.path) or httpx.Response(404))
+    fake = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: made.append(1) or fake(**kw))
+    app = _app()
+    async with app.run_test(size=(200, 50)) as pilot:
+        await _settle(app, pilot)
+        await wait_for_workers(app)
+        asked.clear()
+        made.clear()
+        posters = [(-n, f"https://x/{n}.jpg") for n in range(1, 9)]
+        await app.screen._fetch_covers(posters).wait()
+
+    assert sorted(asked) == [f"/{n}.jpg" for n in range(1, 9)]
+    assert len(made) == 1
+
+
 async def _home_after(monkeypatch, *, missing: bool):
     import anime_sh.tui.screens.home as home_mod
 
-    async def _fetch(url):
+    async def _fetch(url, client=None):
         return None
 
     monkeypatch.setattr(home_mod, "fetch_cover", _fetch)

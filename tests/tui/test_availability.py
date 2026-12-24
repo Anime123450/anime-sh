@@ -77,7 +77,7 @@ async def test_a_source_that_lists_nothing_is_told_apart_from_a_listing():
         assert "no source lists episodes" in detail.sub_title
         assert "Enter tries anyway" in detail.sub_title
         # Not blocked: every released episode can still be tried.
-        assert all(it.available for it in detail.query_one("#episodes").children)
+        assert all(it.available for it in detail.query_one("#episodes").items)
 
 
 async def test_a_failed_check_is_an_error_not_silence():
@@ -89,7 +89,7 @@ async def test_a_failed_check_is_an_error_not_silence():
         assert "couldn't check the sources" in detail.sub_title
         warned = [n for n in app._notifications if n.severity == "warning"]
         assert any("Couldn't check which episodes" in n.message for n in warned)
-        assert all(it.available for it in detail.query_one("#episodes").children)
+        assert all(it.available for it in detail.query_one("#episodes").items)
 
 
 async def test_relayout_during_the_availability_check_does_not_kill_it():
@@ -101,12 +101,12 @@ async def test_relayout_during_the_availability_check_does_not_kill_it():
     async with app.run_test() as pilot:
         detail = await _open(app, pilot)
         await pilot.pause(0.3)
-        detail._relayout_episodes()
+        await pilot.press("v")
         await pilot.pause(0.2)
         gate.set()
         await _settle(app, pilot)
         assert detail._avail_state == "listed"
-        flags = [it.available for it in detail.query_one("#episodes").children]
+        flags = [it.available for it in detail.query_one("#episodes").items]
         assert flags == [True, True, False, False]
 
 

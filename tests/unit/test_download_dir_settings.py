@@ -71,6 +71,35 @@ async def test_download_directory_change_applies_to_next_job(tmp_path):
     assert svc.local_path(anime, 1.0) is None
 
 
+def test_a_whole_list_of_episodes_reads_the_setting_once(tmp_path, monkeypatch):
+    """The setting is the config file. Read once an episode, it froze the app for
+    four seconds whenever ONE PIECE was drawn."""
+    reads, asked = [], []
+
+    def folder():
+        reads.append(1)
+        return tmp_path
+
+    svc = DownloadService(playback=_Playback(lambda: None), downloader=_Downloader(),
+                          store=_Store(), library=_Library(), download_dir=folder)
+    anime, episodes = make_anime(), [float(n) for n in range(1, 1181)]
+    assert svc.on_disk(anime, episodes) == set()
+
+    for n in (3.0, 1100.0, 12.5):
+        path = svc.destination(anime, n)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"video")
+    svc.destination(anime, 7.0).mkdir()  # not a file, and somebody else's:
+    (tmp_path / svc.destination(anime, 1).parent.name / "Extras - E9.mp4").write_bytes(b"")
+    reads.clear()
+    is_file = Path.is_file
+    monkeypatch.setattr(Path, "is_file", lambda self: asked.append(self) or is_file(self))
+    assert svc.on_disk(anime, [*episodes, 12.5]) == {3.0, 12.5, 1100.0}
+    assert len(reads) == 1
+    assert len(asked) == 5, "it asks the disk about episodes that cannot be there"
+    assert {n for n in episodes[:5] if svc.local_path(anime, n)} == {3.0}, "they disagree"
+
+
 async def test_unreadable_download_setting_falls_back_to_default(tmp_path):
     def broken():
         raise ValueError("bad config")

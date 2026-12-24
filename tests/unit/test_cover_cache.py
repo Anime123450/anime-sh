@@ -36,8 +36,7 @@ async def test_a_fetched_cover_is_served_from_disk_next_time(covers, monkeypatch
             calls.append(url)
             return _Resp()
 
-    monkeypatch.setitem(__import__("sys").modules, "httpx",
-                        type("m", (), {"AsyncClient": _Client}))
+    monkeypatch.setattr("httpx.AsyncClient", _Client)
 
     url = "https://example.invalid/cover.jpg?x=1"
     assert await coverart.fetch_cover(url) == b"\x89PNG-pretend"
@@ -55,8 +54,7 @@ async def test_fetch_exception_is_debug_logged_without_logging_the_url(
         async def __aexit__(self, *a): return False
         async def get(self, url): raise RuntimeError("offline")
 
-    monkeypatch.setitem(__import__("sys").modules, "httpx",
-                        type("m", (), {"AsyncClient": _Client}))
+    monkeypatch.setattr("httpx.AsyncClient", _Client)
     url = "https://example.invalid/private-cover.jpg"
     caplog.set_level("DEBUG", logger=coverart.__name__)
 
@@ -76,8 +74,7 @@ async def test_a_failed_fetch_caches_nothing(covers, monkeypatch):
         async def __aexit__(self, *a): return False
         async def get(self, url): return _Resp()
 
-    monkeypatch.setitem(__import__("sys").modules, "httpx",
-                        type("m", (), {"AsyncClient": _Client}))
+    monkeypatch.setattr("httpx.AsyncClient", _Client)
 
     url = "https://example.invalid/missing.jpg"
     assert await coverart.fetch_cover(url) is None

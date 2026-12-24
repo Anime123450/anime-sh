@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from rich.text import Text
 from textual.widgets import Static
 
+from .format import MUTED
 from .rows import fit
 
 #: The wordmark. Two half-blocks and the name — enough to be a logo at one row
@@ -144,7 +145,7 @@ class ActionBar(Static):
             if used + cells > width - 2:
                 break
             out.append(clickable(
-                f"[b $foreground on $panel] {key} [/] [$text-muted]{label}[/]",
+                f"[b $foreground on $panel] {key} [/] [{MUTED}]{label}[/]",
                 f"app.press_key({_KEY_NAMES.get(key, key)!r})",
             ))
             used += cells

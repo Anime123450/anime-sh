@@ -23,6 +23,7 @@ import logging
 import re
 from collections.abc import Awaitable, Callable
 from difflib import SequenceMatcher
+from functools import lru_cache
 
 from ..domain.models import Anime, Status
 from ..domain.titles import conflicts_with_any, season_number
@@ -77,10 +78,14 @@ def _gated(a: str, b: str) -> float:
     return sim
 
 
+@lru_cache(maxsize=4096)
 def pair_score(a: str, b: str) -> float:
     """Similarity of two *normalised* titles; 0.0 when the pair is short and
     only loosely similar (see :data:`SHORT_TITLE_LEN`). Callers keep gating on
-    :data:`MATCH_THRESHOLD`, so a rejected short pair simply never passes."""
+    :data:`MATCH_THRESHOLD`, so a rejected short pair simply never passes.
+
+    Remembered, because the sites all carry the same shows and every search term
+    scores them again: on the app's own thread, that was up to a second."""
     if not a or not b:
         return 0.0
     plain = _gated(a, b)

@@ -11,7 +11,6 @@ schedule, studio and score) renders just as fully as one reached from search.
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import logging
 import textwrap
@@ -32,6 +31,7 @@ from ..coverart import (
     render_cover,
 )
 from ..format import (
+    MUTED,
     _human_duration,
     clean_synopsis,
     episode_air_label,
@@ -110,14 +110,8 @@ def failure_text(number: float, error: NoStreamsFound) -> str:
 
 
 class DetailScreen(Screen):
-    # The episode list is a grid now, so the cursor has to move like one. A
-    # ListView cursor is linear: Down goes to the next *item*, which in a grid
-    # reads as one cell to the right. Up/Down step a whole row; Left/Right step a
-    # single episode.
-    #
-    # `h`/`l` are deliberately not bound — `l` opens My List app-wide, and
-    # quietly stealing it on one screen is worse than having no vim key for
-    # sideways movement.
+    # `h`/`l` are deliberately not bound: `l` opens My List app-wide, and quietly
+    # stealing it on one screen is worse than having no vim key for sideways.
     BINDINGS = [
         ("escape", "app.pop_screen", "Back"),
         ("n", "next_season", "Open the next season"),
@@ -129,40 +123,19 @@ class DetailScreen(Screen):
         ("w", "mark_watched", "Mark watched, up to this episode"),
         ("f", "favorite", "Add to favourites, or remove"),
         Binding("tab", "toggle_focus", show=False),
-        Binding("right", "grid_next", show=False),
-        Binding("left", "grid_prev", show=False),
         # `v` for view, not `g`: `g` is "first row" app-wide, and quietly
         # stealing a key on one screen is worse than picking a duller letter —
         # the same reason `h`/`l` are left alone above.
         ("v", "cycle_layout", "Change how episodes are laid out"),
     ]
 
-    def _move_episode(self, delta: int) -> None:
-        try:
-            lv = self.query_one("#episodes", EpisodeGrid)
-        except Exception:
-            return
-        count = len(lv.children)
-        if not count or lv.index is None:
-            return
-        # Clamped rather than wrapped: rolling from episode 28 back to 1 on a
-        # stray keypress is disorienting in a grid, where it throws the cursor
-        # corner to corner instead of moving it a step.
-        lv.index = max(0, min(count - 1, lv.index + delta))
-
-    def action_grid_next(self) -> None:
-        self._move_episode(1)
-
-    def action_grid_prev(self) -> None:
-        self._move_episode(-1)
-
     # Two arrangements of the same four parts. Wide: the show on the left and
     # the episodes on the right, each as tall as the screen, so neither scrolls
     # the other away. Narrow: stacked, with the episodes taking whatever height
     # the show leaves. The page itself only scrolls when the terminal is too
     # short to hold the show and a handful of episodes (see `#detail-right`).
-    # This is `CSS`, not `DEFAULT_CSS`: app.tcss gives every ListView a height and
-    # every `#episodes` a margin, and default rules always lose to it.
+    # This is `CSS`, not `DEFAULT_CSS`: app.tcss gives `#episodes` a margin and
+    # every ListView a height, and default rules always lose to it.
     CSS = """
     DetailScreen #detail-body { width: 100%; height: 1fr; padding: 0 2; }
     DetailScreen #detail-left { width: 100%; height: auto; }
@@ -186,12 +159,6 @@ class DetailScreen(Screen):
                                        margin: 0 0 0 2; }
     """
 
-    #: Episode cells mounted per yield to the event loop. Mounting is what
-    #: costs — 1175 ONE PIECE cells in one go froze the screen for 5.7 seconds.
-    #: This size puts the first cells up in about a third of a second and keeps
-    #: the worst uninterruptible stretch well under one.
-    _RENDER_CHUNK = 120
-
     def __init__(self, anime: Anime, *, resume_episode: float | None = None,
                  source=None, audio: Audio | None = None) -> None:
         super().__init__()
@@ -211,13 +178,6 @@ class DetailScreen(Screen):
         #   failed     the check itself blew up
         #   unreleased nothing has aired, so there was nothing to ask
         self._avail_state = "checking"
-        # _render_episodes is called from several worker groups (episodes, play,
-        # marks); serialize them so a clear+append from one can't interleave with
-        # another and double the list (seen after a series auto-completes).
-        self._render_lock = asyncio.Lock()
-        # Which render is current. A render in flight stops as soon as a newer
-        # one arrives, so a long grid is never mounted twice over.
-        self._render_gen = 0
         self._layout = self._configured_layout()
 
     @staticmethod
@@ -241,16 +201,10 @@ class DetailScreen(Screen):
         """Settings saved a value; re-lay the episodes if it was the layout."""
         if key == "ui.episodes" and value != self._layout:
             self._layout = str(value)
-            if self._numbers:
-                self._relayout_episodes()
+            self._size_episode_grid()
 
     def action_cycle_layout(self) -> None:
-        """Step to the next episode layout and remember it.
-
-        Switching costs a full re-render, which is why it is a keypress rather
-        than something that happens while you scroll: you choose an arrangement
-        once and it stays chosen, across screens and across runs.
-        """
+        """Step to the next episode layout and remember it, across screens and runs."""
         from ...layout_names import EPISODE_LAYOUTS
 
         nxt = EPISODE_LAYOUTS[
@@ -264,19 +218,7 @@ class DetailScreen(Screen):
         except Exception as e:
             self.notify(f"Couldn't save the layout: {e}", severity="warning")
         self.notify(f"Episode layout: {nxt}")
-        if self._numbers:
-            self._relayout_episodes()
-
-    # Its own group. It used to share "episodes" with `_populate_episodes`, and
-    # an exclusive group cancels the worker already in it: resizing the window
-    # (or pressing v) while the sources were still answering killed the
-    # populate, so the list stayed at AniList's planned count with every
-    # episode looking playable. Renders already serialise on `_render_lock`
-    # and a newer one supersedes an older, so the two can safely overlap.
-    @work(exclusive=True, group="relayout")
-    @guarded("Couldn't re-lay the episode list")
-    async def _relayout_episodes(self) -> None:
-        await self._render_episodes(self._numbers, available=self._available)
+        self._size_episode_grid()
 
     def compose(self) -> ComposeResult:
         # The same two bars the home screen wears, for the same two reasons: the
@@ -308,13 +250,13 @@ class DetailScreen(Screen):
                 yield Static("", id="episode-detail")
         yield ActionBar(id="actionbar")
 
-    # A cell is glyph + space + number, plus one column of gutter either side.
+    # The marker's column, and a space either side of the episode.
     _CELL_GAP = 3
 
     def _cell_width(self) -> int:
-        """One episode cell: glyph, space, the widest number, and its gutter.
+        """One episode: glyph, space, the widest number, on disk or not, and the gap.
 
-        `compact` closes the gutter to a single column. On a series with four
+        `compact` closes the gap to the marker's column. On a series with four
         figures of episodes that is the difference between fifteen across and
         twenty-one, which is six fewer rows for every hundred episodes.
         """
@@ -325,17 +267,8 @@ class DetailScreen(Screen):
     def _episode_columns(self) -> int:
         """How many episodes fit across.
 
-        Not capped at twelve any more. The cap did not make the grid twelve
-        cells wide — it made it twelve *columns*, and a Textual grid divides the
-        width it is given between however many columns it has. On a 190-column
-        terminal that meant twelve columns fifteen cells wide holding five cells
-        of content each: episode 1 and episode 2 sat fourteen spaces apart, and
-        a twelve-episode season was strung out across the whole window with the
-        numbers floating in the gaps.
-
-        Taking every column that fits is what makes the cells sit next to each
-        other. It also costs a long-runner far fewer rows: ONE PIECE's 1175
-        episodes come out at 23 across rather than 12.
+        As many as that and not one more to fill the row, so they sit next to each
+        other and read as one block: ONE PIECE's 1175 come out 23 across.
         """
         if self._layout == "list":
             return 1  # one episode per line; the cursor steps one row at a time
@@ -398,47 +331,26 @@ class DetailScreen(Screen):
         return 8 if height >= 40 else 6 if height >= 32 else 3
 
     def _size_episode_grid(self) -> None:
+        listed = self._layout == "list"
         try:
-            lv = self.query_one("#episodes", EpisodeGrid)
+            grid = self.query_one("#episodes", EpisodeGrid)
+            # The list layout already spells out every episode in its own row, so
+            # the sentence under the grid would say the highlighted one twice.
+            self.query_one("#episode-detail", Static).display = not listed
         except Exception:
             return
-        columns = self._episode_columns()
-        # The list layout already spells out every episode's state in its own row,
-        # so the sentence under the grid would just say the highlighted row twice.
-        with contextlib.suppress(Exception):
-            self.query_one("#episode-detail", Static).display = self._layout != "list"
-        # The class is what narrows the row padding; `_cell_width` narrows the
-        # column to match. Setting one without the other clips the numbers.
-        lv.set_class(self._layout == "compact", "-compact")
-        if self._layout == "list":
-            # Not a grid at all: one full-width row per episode, which is what
-            # the list layout is for.
-            lv.styles.layout = "vertical"
-            lv.columns = 1
-            return
-        lv.styles.layout = "grid"
-        lv.styles.grid_size_columns = columns
-        # One line per row. In a list that fills the column, rows would otherwise
-        # share its whole height between them and drift apart.
-        lv.styles.grid_rows = "1"
-        # Fixed, not fractional. Without this the grid shares its whole width
-        # out between the columns, so the cells stretch and the numbers drift
-        # apart instead of forming a block you can read as one shape.
-        lv.styles.grid_columns = str(self._cell_width())
-        lv.columns = columns  # so its cursor steps a whole row, not one cell
+        grid.arrange(self._episode_columns(),
+                     None if listed else self._cell_width(),
+                     indent=0 if self._layout == "compact" else 1)
 
-    def on_list_view_highlighted(self, event) -> None:
-        """Describe the highlighted episode underneath the grid."""
-        item = event.item
-        if isinstance(item, EpisodeItem):
-            try:
-                # Always one line (see the CSS), so new words in it cannot move
-                # anything. Without `layout=False` Textual lays the whole screen
-                # out again, every episode of it, for each press of an arrow key.
-                self.query_one("#episode-detail", Static).update(
-                    item.detail, layout=False)
-            except Exception as e:
-                log.debug("failed to update highlighted episode detail: %s", e)
+    def on_episode_grid_highlighted(self, event: EpisodeGrid.Highlighted) -> None:
+        """Describe the episode under the cursor, below the grid."""
+        # Always one line (see the CSS), so new words in it cannot move anything.
+        # Without `layout=False` Textual lays the whole screen out again for each
+        # press of an arrow key.
+        with contextlib.suppress(Exception):
+            self.query_one("#episode-detail", Static).update(
+                event.item.detail, layout=False)
 
     def on_mount(self) -> None:
         # Still set, though no `Header` reads them any more: Textual puts them on
@@ -477,7 +389,7 @@ class DetailScreen(Screen):
 
     def action_toggle_focus(self) -> None:
         try:
-            ep_lv = self.query_one("#episodes", ListView)
+            ep_lv = self.query_one("#episodes", EpisodeGrid)
             fp_lv = self.query_one("#franchise-list", ListView)
             panel = self.query_one("#detail-franchise", FranchisePanel)
         except Exception:
@@ -609,9 +521,12 @@ class DetailScreen(Screen):
         self._size_episode_grid()
         self._paint_shell()
         size = (event.size.width, event.size.height)
-        if size == getattr(self, "_cover_size", None):
+        before, self._cover_size = getattr(self, "_cover_size", None), size
+        if size == before:
             return
-        self._cover_size = size
+        if before and isinstance(self.focused, EpisodeGrid):
+            # Not on the way in: the page opens at the top.
+            self.call_after_refresh(self.focused.show_cursor)
         if getattr(self, "_cover_data", None):
             self._remount_cover()
 
@@ -638,7 +553,7 @@ class DetailScreen(Screen):
         self._refresh_subtitle(None)
         await self._load_marks()
         count = self._known_episodes()
-        await self._render_episodes([float(n) for n in range(1, count + 1)] or [1.0])
+        self._render_episodes([float(n) for n in range(1, count + 1)] or [1.0])
 
         fresh = await self._fresh_metadata()
         if fresh is not None:
@@ -658,7 +573,7 @@ class DetailScreen(Screen):
         planned = self.anime.episode_count or 0
         numbers = sorted({float(n) for n in range(1, self._known_episodes() + 1)}
                          | set(available or []) | self._upcoming_numbers(planned))
-        await self._render_episodes(
+        self._render_episodes(
             numbers or [1.0],
             available=set(available) if available or not released else None,
         )
@@ -761,7 +676,7 @@ class DetailScreen(Screen):
         try:
             await self._load_marks()
             if self._numbers:
-                await self._render_episodes(
+                self._render_episodes(
                     self._numbers, available=self._available, keep_cursor=True)
         except Exception:
             return  # a refresh that fails leaves the marks as they were
@@ -805,15 +720,12 @@ class DetailScreen(Screen):
     def _cursor_episode(self) -> float | None:
         """The episode the cursor is on right now, or None."""
         try:
-            lv = self.query_one("#episodes", EpisodeGrid)
+            item = self.query_one("#episodes", EpisodeGrid).current
         except Exception:
             return None
-        idx = lv.index
-        if idx is None or not 0 <= idx < len(self._numbers):
-            return None
-        return self._numbers[idx]
+        return item.number if item else None
 
-    async def _render_episodes(
+    def _render_episodes(
         self, numbers: list[float], available: set[float] | None = None,
         *, keep_cursor: bool = False,
     ) -> None:
@@ -854,40 +766,27 @@ class DetailScreen(Screen):
             else min(partial) if partial
             else next((n for n in numbers if n > watched_through and is_avail(n)), None)
         )
-        # Serialize the clear+append: without this, a concurrent render (play /
-        # marks / episodes workers all call here) can interleave — one clears, the
-        # other clears, both append — and the list ends up doubled.
         # Which episodes are already on disk. Asked of the playback service so
-        # the mark and the thing that actually plays agree; a local read, so no
-        # network and nothing to await per episode.
+        # the mark and the thing that actually plays agree.
         playback = getattr(self.app.services, "playback", None)
         downloaded = set()
-        if playback is not None and hasattr(playback, "is_downloaded"):
-            downloaded = {
-                n for n in numbers if playback.is_downloaded(self.anime, n)
-            }
-
-        # Bumped outside the lock on purpose. A later render must be able to tell
-        # an in-flight one to stop *while* it is still holding the lock —
-        # otherwise the newer call queues behind a long fill, and the screen
-        # mounts a thousand cells only to clear them and mount them again.
-        self._render_gen += 1
-        gen = self._render_gen
+        if playback is not None and hasattr(playback, "downloaded"):
+            downloaded = playback.downloaded(self.anime, numbers)
 
         width = len(f"{max(numbers, default=1):g}")
+        cursor = kept if kept in numbers else next_number
         select_index = 0
         items: list[EpisodeItem] = []
         for i, number in enumerate(numbers):
             avail = is_avail(number)
             is_watched = number <= watched_through
             pct = partial.get(number)
-            if number == (kept if kept in numbers else next_number):
+            if number == cursor:
                 select_index = i
             items.append(
                 EpisodeItem(
                     number,
                     width=width,
-                    layout=self._layout,
                     downloaded=number in downloaded,
                     watched=is_watched,
                     resume_s=1 if number == resume else 0,
@@ -899,40 +798,13 @@ class DetailScreen(Screen):
                 )
             )
 
-        async with self._render_lock:
-            if gen != self._render_gen:
-                return
-            lv = self.query_one("#episodes", EpisodeGrid)
-            await lv.clear()
-            # Mounted in chunks, yielding between them. Building the cells is
-            # nearly free (0.09s for ONE PIECE's 1175); *mounting* them is what
-            # costs, and doing it in one go froze the screen for 5.7 seconds on
-            # a long-running show — twice, because this runs again once the
-            # provider's episode list arrives. In chunks the first cells are up
-            # in 0.35s and the screen stays answerable while the rest fill in.
-            placed = False
-            for start in range(0, len(items), self._RENDER_CHUNK):
-                if gen != self._render_gen:
-                    return  # a newer render is waiting; stop wasting mounts
-                lv.extend(items[start:start + self._RENDER_CHUNK])
-                if not placed and select_index < start + self._RENDER_CHUNK:
-                    # As soon as the cursor's own cell exists, put the cursor on
-                    # it — waiting for the whole grid would leave the episode you
-                    # came here to play unselected for seconds.
-                    self._size_episode_grid()
-                    lv.index = select_index
-                    self._focus_grid(lv)
-                    placed = True
-                if start + self._RENDER_CHUNK < len(items):
-                    await asyncio.sleep(0)
-            if not placed:
-                self._size_episode_grid()
-                lv.index = select_index
-                self._focus_grid(lv)
-            else:
-                # The column count depends on the widest episode number, which
-                # is only certain once every cell is mounted.
-                self._size_episode_grid()
+        try:
+            grid = self.query_one("#episodes", EpisodeGrid)
+        except Exception:
+            return  # the screen has closed
+        self._size_episode_grid()
+        grid.fill(items, select_index)
+        self._focus_grid(grid)
         self._refresh_action(next_number, partial, watched_through)
 
     def _refresh_action(self, next_number, partial: dict, watched_through) -> None:
@@ -946,7 +818,8 @@ class DetailScreen(Screen):
                         + (f"[dim]Episode 1 {when}.[/dim]" if when
                            else "[dim]There is nothing to play until it airs.[/dim]"))
             elif total and watched_through >= total:
-                text = "[b $background on $success] ✓ finished [/] [$text-muted]You've watched every episode.[/]"
+                text = ("[b $background on $success] ✓ finished [/] "
+                        f"[{MUTED}]You've watched every episode.[/]")
             elif self._available is not None and self._available:
                 # Nothing left to play *here*, but the series isn't finished —
                 # this source just stops earlier than the show does. Silence
@@ -1002,28 +875,29 @@ class DetailScreen(Screen):
             pass
         self.title = self.anime.title.preferred
 
-    def on_list_view_selected(self, event: ListView.Selected) -> None:
+    def on_episode_grid_selected(self, event: EpisodeGrid.Selected) -> None:
         item = event.item
-        if isinstance(item, EpisodeItem):
-            if not item.available:
-                if not self._aired_but_unlisted(item.number):
-                    self.notify(
-                        f"Episode {item.number:g} isn't available yet.",
-                        severity="warning",
-                    )
-                    return
-                # It has aired; the source just doesn't list it. Lists lag (and
-                # the walk tries every provider, not only this one), so say so
-                # and try rather than refuse an episode that may well play.
+        if not item.available:
+            if not self._aired_but_unlisted(item.number):
                 self.notify(
-                    f"Episode {item.number:g} isn't listed by "
-                    f"{self.source.provider if self.source else 'the sources'}"
-                    " — trying anyway…",
-                    severity="warning", timeout=4,
+                    f"Episode {item.number:g} isn't available yet.",
+                    severity="warning",
                 )
-            self._play(item.number)
-        elif isinstance(item, FranchiseItem):
-            self.app.push_screen(DetailScreen(item.entry.anime))
+                return
+            # It has aired; the source just doesn't list it. Lists lag (and the
+            # walk tries every provider, not only this one), so say so and try
+            # rather than refuse an episode that may well play.
+            self.notify(
+                f"Episode {item.number:g} isn't listed by "
+                f"{self.source.provider if self.source else 'the sources'}"
+                " — trying anyway…",
+                severity="warning", timeout=4,
+            )
+        self._play(item.number)
+
+    def on_list_view_selected(self, event: ListView.Selected) -> None:
+        if isinstance(event.item, FranchiseItem):
+            self.app.push_screen(DetailScreen(event.item.entry.anime))
 
     def _aired_but_unlisted(self, number: float) -> bool:
         """An episode that is out but absent from the source's list (TUI-11)."""
@@ -1045,22 +919,8 @@ class DetailScreen(Screen):
             self._mark_franchise_entry(highlighted.entry.anime)
             return
 
-        try:
-            ep_lv = self.query_one("#episodes", EpisodeGrid)
-        except Exception:
-            try:
-                ep_lv = self.query_one("#episodes", ListView)
-            except Exception:
-                return
-
-        highlighted = ep_lv.highlighted_child
-        if isinstance(highlighted, EpisodeItem):
-            num = float(highlighted.number)
-        elif ep_lv.index is not None and 0 <= ep_lv.index < len(self._numbers):
-            num = float(self._numbers[ep_lv.index])
-        elif ep_lv.index is not None:
-            num = float(ep_lv.index + 1)
-        else:
+        num = self._cursor_episode()
+        if num is None:
             return
 
         # No "are you sure?": a question on every mark is a price paid each time
@@ -1133,7 +993,7 @@ class DetailScreen(Screen):
             await self._load_marks()
             self._refresh_header()
             if self._numbers:
-                await self._render_episodes(self._numbers, available=self._available)
+                self._render_episodes(self._numbers, available=self._available)
         except Exception as e:  # saved already; a repaint hiccup is not a failure
             log.debug("repaint after mark failed: %s", e)
 
@@ -1214,7 +1074,7 @@ class DetailScreen(Screen):
         try:
             await self._load_marks()
             if self._numbers:
-                await self._render_episodes(self._numbers, available=self._available)
+                self._render_episodes(self._numbers, available=self._available)
         except Exception:
             pass
         # mpv plays in its own window while Textual sits idle in the background,

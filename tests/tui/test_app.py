@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
-from textual.widgets import Label, ListView, Static
+from textual.widgets import ListView, Static
 
 from anime_sh.domain.events import PlaybackEvent
 from anime_sh.domain.models import (
@@ -35,7 +35,7 @@ from anime_sh.tui.cards import Shelf
 from anime_sh.tui.screens.detail import DetailScreen
 from anime_sh.tui.screens.sources import SourcesScreen
 from anime_sh.tui.screens.watch_order import WatchOrderItem, WatchOrderScreen
-from anime_sh.tui.widgets import SourceItem
+from anime_sh.tui.widgets import EpisodeGrid, SourceItem
 from anime_sh.tui.screens.help import HelpScreen
 from anime_sh.tui.screens.mylist import MyListScreen
 from .workers import wait_for_workers
@@ -437,8 +437,8 @@ async def test_selecting_episode_triggers_playback():
         await pilot.pause()
         await wait_for_workers(app)
         await pilot.pause()
-        episodes = detail.query_one("#episodes", ListView)
-        assert len(episodes) == 3
+        episodes = detail.query_one(EpisodeGrid)
+        assert len(episodes.items) == 3
         episodes.focus()
         episodes.index = 1
         await pilot.press("enter")
@@ -468,8 +468,8 @@ async def test_episode_marks_and_next_up_cursor():
         await pilot.pause()
         await wait_for_workers(app)
         await pilot.pause()
-        episodes = detail.query_one("#episodes", ListView)
-        items = list(episodes.children)
+        episodes = detail.query_one(EpisodeGrid)
+        items = episodes.items
         assert [it.watched for it in items] == [True, False, False]
         assert [it.progress_pct for it in items] == [None, 50, None]
         assert episodes.index == 1  # next up = the in-progress episode
@@ -498,7 +498,7 @@ async def test_synced_progress_marks_all_earlier_episodes():
         await pilot.pause()
         await wait_for_workers(app)
         await pilot.pause()
-        items = list(detail.query_one("#episodes", ListView).children)
+        items = detail.query_one(EpisodeGrid).items
         assert [it.watched for it in items[:6]] == [True] * 6
         assert [it.watched for it in items[6:]] == [False] * 6
         assert items[6].is_next  # cursor target: first unwatched
@@ -528,8 +528,8 @@ async def test_detail_refreshes_marks_after_playing():
         await pilot.pause()
         await wait_for_workers(app)
         await pilot.pause()
-        episodes = detail.query_one("#episodes", ListView)
-        assert [it.watched for it in episodes.children] == [False, False, False]
+        episodes = detail.query_one(EpisodeGrid)
+        assert [it.watched for it in episodes.items] == [False, False, False]
         episodes.focus()
         episodes.index = 0
         await pilot.press("enter")
@@ -538,7 +538,7 @@ async def test_detail_refreshes_marks_after_playing():
         await pilot.pause()
         assert playback.played == [(1, 1.0)]
         # Episode 1's ✓ appears without re-opening the screen.
-        assert detail.query_one("#episodes", ListView).children[0].watched is True
+        assert detail.query_one(EpisodeGrid).items[0].watched is True
 
 
 async def test_marks_refresh_live_on_playback_event():
@@ -560,7 +560,7 @@ async def test_marks_refresh_live_on_playback_event():
         await pilot.pause()
         await wait_for_workers(app)
         await pilot.pause()
-        items = detail.query_one("#episodes", ListView).children
+        items = detail.query_one(EpisodeGrid).items
         assert [it.watched for it in items] == [True, False, False]
         # Episode 2 completes during auto-next → a playback event fires.
         library.progress.append(
@@ -569,7 +569,7 @@ async def test_marks_refresh_live_on_playback_event():
         await pilot.pause()
         await wait_for_workers(app)
         await pilot.pause()
-        items = detail.query_one("#episodes", ListView).children
+        items = detail.query_one(EpisodeGrid).items
         assert [it.watched for it in items] == [True, True, False]  # ep 2 now ✓, live
 
 
@@ -592,7 +592,7 @@ async def test_resume_pin_advances_after_you_finish_it():
         await pilot.pause()
         await wait_for_workers(app)
         await pilot.pause()
-        episodes = detail.query_one("#episodes", ListView)
+        episodes = detail.query_one(EpisodeGrid)
         assert episodes.index == 1  # cursor on the pinned resume episode (ep 2)
         # Finish episode 2 → a playback event fires; the action line rolls on to ep 3.
         library.progress.append(
@@ -609,26 +609,6 @@ async def test_resume_pin_advances_after_you_finish_it():
             detail.query_one("#detail-action").render()).lower()
 
 
-async def test_episode_list_not_doubled_by_concurrent_renders():
-    # Regression: when a series auto-completes, the play/marks/episodes workers
-    # all re-render the episode list at once. Concurrent clear+append used to
-    # interleave and double the list (Ep 1-12 shown twice). Renders serialize now.
-    import asyncio as _asyncio
-
-    app, _ = _make_app()
-    async with app.run_test() as pilot:
-        await pilot.pause()
-        detail = DetailScreen(_anime(1, "Frieren", eps=3))
-        await app.push_screen(detail)
-        await pilot.pause()
-        await wait_for_workers(app)
-        await pilot.pause()
-        nums = [1.0, 2.0, 3.0]
-        await _asyncio.gather(*(detail._render_episodes(nums) for _ in range(5)))
-        await pilot.pause()
-        assert len(detail.query_one("#episodes", ListView)) == 3  # not 15
-
-
 async def test_unlisted_episodes_stay_listed_and_are_tried_anyway():
     # Planned 3 eps, only 1-2 listed: the full season stays visible and the
     # missing one is marked unavailable. It has aired, though, so Enter tries
@@ -643,9 +623,9 @@ async def test_unlisted_episodes_stay_listed_and_are_tried_anyway():
         await pilot.pause()
         await wait_for_workers(app)
         await pilot.pause()
-        episodes = detail.query_one("#episodes", ListView)
-        assert len(episodes) == 3  # not trimmed to the 2 available
-        items = list(episodes.children)
+        episodes = detail.query_one(EpisodeGrid)
+        assert len(episodes.items) == 3  # not trimmed to the 2 available
+        items = episodes.items
         assert [it.available for it in items] == [True, True, False]
         assert "3/3" not in (detail.sub_title or "") and "2/3" in detail.sub_title
         episodes.focus()
@@ -705,8 +685,6 @@ async def test_source_without_the_pinned_episode_does_not_offer_it():
     episodes were also labelled "not aired yet" on a season that finished airing
     in 2025; the real reason is the source, and switching source fixes it.
     """
-    from anime_sh.tui.widgets import EpisodeItem
-
     now = datetime.now(timezone.utc)
     library = FakeLibrary()
     library.progress = [
@@ -727,7 +705,7 @@ async def test_source_without_the_pinned_episode_does_not_offer_it():
         await pilot.pause()
 
         # The source carries only episodes 1-4.
-        await detail._render_episodes([float(n) for n in range(1, 13)],
+        detail._render_episodes([float(n) for n in range(1, 13)],
                                       available={1.0, 2.0, 3.0, 4.0})
         await pilot.pause()
 
@@ -736,9 +714,9 @@ async def test_source_without_the_pinned_episode_does_not_offer_it():
         assert "no further episodes" in text.lower()
 
         # And the unavailable episodes blame the source, not the airing schedule.
-        items = list(detail.query_one("#episodes", ListView).children)
-        ep5 = [i for i in items if isinstance(i, EpisodeItem) and i.number == 5.0][0]
-        assert "not aired yet" not in str(ep5.query_one(Label).render())
+        items = detail.query_one(EpisodeGrid).items
+        ep5 = next(i for i in items if i.number == 5.0)
+        assert "not aired yet" not in ep5.detail
 
 
 async def test_the_show_you_just_watched_leads_continue_watching():
@@ -839,7 +817,7 @@ async def test_detail_lists_scheduled_episodes_when_the_total_is_unknown():
         await pilot.pause()
         await wait_for_workers(app)
         await pilot.pause()
-        items = list(detail.query_one("#episodes", ListView).children)
+        items = detail.query_one(EpisodeGrid).items
         assert [it.number for it in items] == [float(n) for n in range(1, 13)]
         assert all(it.available for it in items[:6])
         assert not any(it.available for it in items[6:])
@@ -876,7 +854,7 @@ async def test_an_unreleased_show_lists_nothing_playable():
         await pilot.pause()
         await wait_for_workers(app)
         await pilot.pause()
-        items = list(detail.query_one("#episodes", ListView).children)
+        items = detail.query_one(EpisodeGrid).items
         assert len(items) <= 1
         assert not any(it.available for it in items)
         assert "not released" in items[0].detail

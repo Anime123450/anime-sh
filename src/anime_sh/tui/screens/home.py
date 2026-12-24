@@ -44,6 +44,7 @@ from ..coverart import (
     COVER_RETRY_S,
     BoundedCache,
     cached_cover,
+    cover_client,
     cover_known_missing,
     cover_rows,
     faded_banner,
@@ -939,7 +940,7 @@ class HomeScreen(Screen):
                     return  # another shelf wanted the same show and got there
                 if self._cover_cooling(anilist):
                     return  # failed a moment ago; not once per shelf
-                data = await fetch_cover(url)
+                data = await fetch_cover(url, client)
                 if data:
                     self._covers[anilist] = data
                     self._apply_cover(anilist, data)
@@ -953,7 +954,8 @@ class HomeScreen(Screen):
                     # Don't brand it missing for the rest of the session.
                     self._cover_failed(anilist)
 
-        await asyncio.gather(*(one(a, u) for a, u in wanted))
+        async with cover_client() as client:
+            await asyncio.gather(*(one(a, u) for a, u in wanted))
 
     def _cover_cooling(self, key) -> bool:
         until = self._cover_retry.get(key)

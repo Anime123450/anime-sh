@@ -8,9 +8,10 @@ The show's metadata is cached so ``anime downloads`` renders titles offline.
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Callable, Iterable
 
 from ..domain.models import Anime, Audio, DownloadStatus
 from ..domain.ports import DownloadStore, Downloader, Library
@@ -104,6 +105,22 @@ class DownloadService:
         """
         dest = self.destination(anime, episode)
         return dest if dest.is_file() else None
+
+    def on_disk(self, anime: Anime, episodes: Iterable[float]) -> set[float]:
+        """Which of these `local_path` would find, looking the folder up once.
+
+        That is a setting, read from the file each time so that a change applies.
+        Asked for an episode at a time it was the config parsed 1,180 times to
+        list ONE PIECE, and the app frozen for four seconds, at every repaint.
+        """
+        root = self._dir
+        folder = self.destination(anime, 1, root=root).parent
+        if not folder.is_dir():
+            return set()
+        # Then only the files that are there: asking after all 1,180 took 0.14 s.
+        there = {name.rpartition(" - E")[2] for name in os.listdir(folder)}
+        return {n for n in episodes if f"{n:g}.mp4" in there
+                and self.destination(anime, n, root=root).is_file()}
 
     async def download(
         self, anime: Anime, episode: float, *, audio: Audio = Audio.SUB,

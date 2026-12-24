@@ -12,6 +12,12 @@ from rich.cells import cell_len, set_cell_size
 from ..domain.models import Anime, Format, WatchProgress
 from ..domain.timing import countdown
 
+#: Quiet text, for markup. The percentages are the theme's own, said again: Textual
+#: drops them when a variable is read from markup, so the text that should have
+#: been the quietest on the screen came out pure white.
+MUTED, DISABLED = "$text-muted 60%", "$text-disabled 38%"
+
+
 def next_episode_line(anime: Anime, now: datetime | None = None) -> str | None:
     """"Ep 3 in 5d 3h" for a currently-airing show, else None."""
     if anime.next_airing_episode and anime.next_airing_at:
