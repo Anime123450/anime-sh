@@ -7,6 +7,7 @@ the show's metadata so the favorites list renders offline; the identity spine
 
 from __future__ import annotations
 
+import asyncio
 from collections import Counter
 from datetime import datetime, timezone
 
@@ -64,6 +65,10 @@ def _checked(data: object) -> dict[str, list[dict]]:
 class LibraryService:
     def __init__(self, library: Library) -> None:
         self._library = library
+        # One change at a time, in the order they were asked for. Each looks
+        # before it writes, so an undo pressed right after a mark did not find
+        # that mark yet, and took back the one before it.
+        self._changing = asyncio.Lock()
 
     async def continue_watching(self, *, limit: int = 20) -> list[ResumeItem]:
         return await self._library.continue_watching(limit=limit)
@@ -75,17 +80,19 @@ class LibraryService:
 
     async def unmark(self, anime: Anime) -> int:
         """Clear all local watch progress for a show. Returns rows removed."""
-        if not await self._library.all_progress(anime.id):
-            return 0
-        return await self._library.edit(
-            anime.id, f"clear progress in {anime.title.preferred}", clear=True
-        )
+        async with self._changing:
+            if not await self._library.all_progress(anime.id):
+                return 0
+            return await self._library.edit(
+                anime.id, f"clear progress in {anime.title.preferred}", clear=True
+            )
 
     async def undo(self, tracker: Tracker | None = None) -> tuple[str, str] | None:
         """Take back the latest mark, unmark or favorite, on the tracker too if
         that is where it went. Returns what was undone and a remark about the
         tracker ("" when there is nothing to say), or None if there was nothing."""
-        undone = await self._library.undo()
+        async with self._changing:
+            undone = await self._library.undo()
         if undone is None:
             return None
         if tracker is None or undone.tracker_progress is None:
@@ -189,30 +196,35 @@ class LibraryService:
     ) -> list[float]:
         """Mark episodes complete without playing. By default every episode
         1..``up_to`` (catch-up); ``single`` marks only ``up_to``. Caches the
-        show's metadata so it renders offline. Returns the episodes marked.
+        show's metadata so it renders offline.
+
+        Returns the episodes this changed, so none if you had watched them all.
+        A caller that called that "marked, `u` undoes it" sent `u` to whatever
+        you had done before it.
 
         Bounds are checked here rather than in the CLI so that every caller
-        gets them, and so the number the caller goes on to report is one that
-        was actually written.
+        gets them.
         """
         self._check_mark_bounds(anime, up_to, single=single)
         numbers = [up_to] if single else [float(n) for n in range(1, int(up_to) + 1)]
         now = datetime.now(timezone.utc)
-        await self._library.save_anime(anime)
-        # An episode you really watched keeps the day you watched it.
-        done = {p.episode for p in await self._library.all_progress(anime.id) if p.completed}
-        rows = [
-            WatchProgress(anime_id=anime.id, episode=n, position_s=1,
-                          duration_s=1, updated_at=now, completed=True)
-            for n in numbers if n not in done
-        ]
-        if rows or tracker_progress is not None:
-            which = f"{up_to:g}" if len(numbers) == 1 else f"1–{numbers[-1]:g}"
-            await self._library.edit(
-                anime.id, f"mark {anime.title.preferred} {which}", save=rows,
-                tracker_progress=tracker_progress,
-            )
-        return numbers
+        async with self._changing:
+            await self._library.save_anime(anime)
+            # An episode you really watched keeps the day you watched it.
+            progress = await self._library.all_progress(anime.id)
+            done = {p.episode for p in progress if p.completed}
+            new = [n for n in numbers if n not in done]
+            if new or tracker_progress is not None:
+                first, last = (new or numbers)[0], (new or numbers)[-1]
+                which = f"{last:g}" if first == last else f"{first:g}–{last:g}"
+                await self._library.edit(
+                    anime.id, f"mark {anime.title.preferred} {which}",
+                    save=[WatchProgress(anime_id=anime.id, episode=n, position_s=1,
+                                        duration_s=1, updated_at=now, completed=True)
+                          for n in new],
+                    tracker_progress=tracker_progress,
+                )
+        return new
 
     async def history(self, *, limit: int = 50) -> list[HistoryItem]:
         return await self._library.list_history(limit=limit)
@@ -266,8 +278,18 @@ class LibraryService:
         return await self._library.list_favorites()
 
     async def set_favorite(self, anime: Anime, favorite: bool) -> None:
-        if favorite == await self._library.is_favorite(anime.id):
-            return
+        async with self._changing:
+            if favorite != await self._library.is_favorite(anime.id):
+                await self._save_favorite(anime, favorite)
+
+    async def toggle_favorite(self, anime: Anime) -> bool:
+        """Add it, or remove it if it is there. Returns whether it is one now."""
+        async with self._changing:
+            wanted = not await self._library.is_favorite(anime.id)
+            await self._save_favorite(anime, wanted)
+        return wanted
+
+    async def _save_favorite(self, anime: Anime, favorite: bool) -> None:
         await self._library.save_anime(anime)
         verb = "favorite" if favorite else "unfavorite"
         await self._library.edit(

@@ -63,6 +63,17 @@ class Season(str, Enum):
     SUMMER = "SUMMER"
     FALL = "FALL"
 
+    @classmethod
+    def on(cls, day: date) -> tuple[Season, int]:
+        """The season on the air on ``day``, and the year it belongs to.
+
+        Calendar quarters. AniList's reference puts December in winter, but what
+        it files there starts in January, as the others do in April, July and
+        October. Going by the reference, "this season" was for one month in
+        every three a list of shows that had not begun.
+        """
+        return tuple(cls)[(day.month - 1) // 3], day.year
+
 
 class Audio(str, Enum):
     SUB = "SUB"

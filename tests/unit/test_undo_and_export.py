@@ -6,6 +6,7 @@ these tests are about what must *not* be lost.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import datetime, timedelta, timezone
 
@@ -51,7 +52,7 @@ async def test_undoing_a_mark_puts_back_exactly_what_was_there(service):
 
     undone = await service.undo()
 
-    assert undone == ("mark Show 1–12", "")
+    assert undone == ("mark Show 2–12", ""), "episode 1 was watched already"
     assert list((await _rows(service)).values()) == before
     assert await service.undo() is None
 
@@ -81,6 +82,29 @@ async def test_changes_are_undone_newest_first(service):
     labels = [(await service.undo())[0] for _ in range(3)]
     assert labels == ["clear progress in Show", "favorite Show", "mark Show 1–3"]
     assert await _rows(service) == {} and await service.favorites() == []
+
+
+async def test_a_mark_reports_and_undoes_only_what_it_changed(service):
+    await service.mark_watched(SHOW, 4)
+    assert await service.mark_watched(SHOW, 6) == [5, 6]
+    assert await service.mark_watched(SHOW, 6) == []
+    assert await service.undo() == ("mark Show 5–6", "")
+    assert len(await _rows(service)) == 4
+
+
+async def test_undo_waits_for_the_change_before_it(service):
+    """Pressed right after a mark, it did not find that mark yet and took back
+    the change before it."""
+    await service.set_favorite(OTHER, True)
+    _, undone = await asyncio.gather(service.mark_watched(SHOW, 3), service.undo())
+    assert undone == ("mark Show 1–3", "")
+    assert [f.anime.id for f in await service.favorites()] == [OTHER.id]
+
+
+async def test_pressing_favourite_twice_is_on_and_off(service):
+    presses = [service.toggle_favorite(SHOW) for _ in range(2)]
+    assert await asyncio.gather(*presses) == [True, False]
+    assert await service.favorites() == []
 
 
 async def test_a_mark_keeps_the_day_you_watched_an_episode(service):
@@ -201,6 +225,13 @@ def test_undoing_a_mark_takes_it_back_from_anilist_too(world):  # noqa: F811
     assert world.tracker.progress == 12
     assert "AniList is back at episode 5" in world.run("undo").out
     assert world.tracker.progress == 5
+
+
+def test_repeating_a_mark_says_so_and_is_not_a_change_to_undo(world):  # noqa: F811
+    world.tracker = _AniListAccount(5)
+    world.run("mark", "frieren", "12")
+    assert "You have already watched Frieren" in world.run("mark", "frieren", "12").out
+    assert "AniList is back at episode 5" in world.run("undo").out
 
 
 def test_a_show_that_was_not_on_anilist_is_mentioned(world):  # noqa: F811

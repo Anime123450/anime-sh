@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import date
 
 import pytest
 import typer
@@ -12,7 +13,7 @@ from anime_sh.cli.main import (
     _calendar, _ep_list, _match_list_entry, _parse_episode_spec, _seasonal, _trending,
 )
 from anime_sh.domain.errors import MetadataError, NoStreamsFound
-from anime_sh.domain.models import Anime, AnimeId, ListEntry, Title
+from anime_sh.domain.models import Anime, AnimeId, ListEntry, Season, Title
 
 from .fakes import NothingWatched, make_anime
 
@@ -284,3 +285,15 @@ def test_main_treats_ctrl_c_as_deliberate(monkeypatch, capsys):
         cli_main.main()
     assert exc.value.code == 130
     assert "Interrupted" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("day, season", [
+    (date(2026, 1, 1), (Season.WINTER, 2026)),
+    (date(2026, 3, 31), (Season.WINTER, 2026)),
+    (date(2026, 4, 1), (Season.SPRING, 2026)),
+    (date(2026, 9, 30), (Season.SUMMER, 2026)),
+    (date(2026, 12, 23), (Season.FALL, 2026)),
+])
+def test_this_season_is_the_one_on_the_air(day, season):
+    """In December it was winter's, whose 20 most popular shows had not begun."""
+    assert Season.on(day) == season

@@ -254,3 +254,13 @@ def test_a_synonym_match_ranks_below_a_real_title_match():
     by_synonym = _titled(2, "Something Else", synonyms=["Gintama"])
     nq, sq = _norm("Gintama"), _squash("Gintama")
     assert _rank_score(by_title, nq, sq) > _rank_score(by_synonym, nq, sq)
+
+
+def test_an_alias_does_not_outrank_a_name():
+    """Between shows about as popular as each other, the one *called* that wins
+    over the one somebody listed that as an alias for."""
+    from anime_sh.app.search import _ranked
+
+    alias = _titled(1, "Onigiri", synonyms=("Demon Slayer",), popularity=50_000)
+    name = _titled(2, "Demon Slayer: Kimetsu no Yaiba", popularity=50_000)
+    assert _ranked([alias, name], "demon slayer", 2)[0] is name

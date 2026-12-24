@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import html
 import json
+import logging
 import re
 from datetime import date, datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
@@ -28,6 +29,8 @@ from ..http import HttpClient, HttpError, RateLimited
 
 if TYPE_CHECKING:
     from ..cache.kv import KvCache
+
+log = logging.getLogger(__name__)
 
 API = "https://graphql.anilist.co"
 
