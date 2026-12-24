@@ -307,7 +307,7 @@ Still rejected, and these have held up:
   Twenty columns of permanent labels is orientation worth having beside three
   tall lists of text; beside horizontal shelves it is twenty columns taken off
   every shelf to repeat what the shelf headings already say, and a shelf is
-  measured in posters. The digits `1`-`4` still jump.
+  measured in posters. The digits still jump, counting from the top.
 - **Shelf caps and `z`.** Same reason: a shelf that holds everything it was
   given has nothing to expand.
 
@@ -345,7 +345,7 @@ at the foot now says it.
 
 **Modals** are the one place a border is right: a thing floating over another
 thing needs an edge. They are framed in `$panel`, never `$accent` — accent means
-"the keyboard is here", and the help sheet takes no input at all. Help is
+"the keyboard is here", and the help sheet takes none but scrolling. Help is
 bounded at `max-height: 100%` and scrolls, because a modal that runs off the
 bottom of the screen carries its own instructions for closing it over the edge.
 It is keys only; three closing paragraphs of prose made it forty-four rows tall

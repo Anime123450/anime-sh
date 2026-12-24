@@ -19,7 +19,7 @@ import textwrap
 from textual import work
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Container, Horizontal, Vertical, VerticalScroll
+from textual.containers import Container, Horizontal, Vertical
 from textual.screen import Screen
 from textual.widgets import Label, ListView, Static
 
@@ -43,7 +43,7 @@ from ..franchise_panel import FranchiseItem, FranchisePanel
 from ..guard import guarded
 from ..rows import _lit
 from ..shell import ActionBar, TopBar, spaced
-from ..widgets import EpisodeGrid, EpisodeItem
+from ..widgets import EpisodeGrid, EpisodeItem, Page
 from .sources import SourceChoice, SourcesScreen
 
 log = logging.getLogger(__name__)
@@ -129,8 +129,6 @@ class DetailScreen(Screen):
         ("w", "mark_watched", "Mark watched, up to this episode"),
         ("f", "favorite", "Add to favourites, or remove"),
         Binding("tab", "toggle_focus", show=False),
-        Binding("j", "grid_down", show=False),
-        Binding("k", "grid_up", show=False),
         Binding("right", "grid_next", show=False),
         Binding("left", "grid_prev", show=False),
         # `v` for view, not `g`: `g` is "first row" app-wide, and quietly
@@ -152,12 +150,6 @@ class DetailScreen(Screen):
         # corner to corner instead of moving it a step.
         lv.index = max(0, min(count - 1, lv.index + delta))
 
-    def action_grid_down(self) -> None:
-        self._move_episode(self._episode_columns())
-
-    def action_grid_up(self) -> None:
-        self._move_episode(-self._episode_columns())
-
     def action_grid_next(self) -> None:
         self._move_episode(1)
 
@@ -169,8 +161,8 @@ class DetailScreen(Screen):
     # the other away. Narrow: stacked, with the episodes taking whatever height
     # the show leaves. The page itself only scrolls when the terminal is too
     # short to hold the show and a handful of episodes (see `#detail-right`).
-    # This is `CSS`, not `DEFAULT_CSS`: app.tcss gives every ListView a ten-row
-    # cap and every `#episodes` a margin, and default rules always lose to it.
+    # This is `CSS`, not `DEFAULT_CSS`: app.tcss gives every ListView a height and
+    # every `#episodes` a margin, and default rules always lose to it.
     CSS = """
     DetailScreen #detail-body { width: 100%; height: 1fr; padding: 0 2; }
     DetailScreen #detail-left { width: 100%; height: auto; }
@@ -182,11 +174,11 @@ class DetailScreen(Screen):
     DetailScreen #detail-action { height: auto; padding: 1 0 0 0; }
     DetailScreen #detail-right { width: 100%; height: 1fr; min-height: 8; }
     DetailScreen #detail-meta { background: $background; margin: 0; }
-    DetailScreen #episodes { height: 1fr; max-height: 100000; margin: 0;
-                             padding: 0; background: $surface; }
+    DetailScreen #episodes { height: 1fr; margin: 0; padding: 0;
+                             background: $surface; }
     DetailScreen #sec-episodes { margin: 0 0 0 0; }
-    DetailScreen #episode-detail { height: auto; padding: 0 0 0 1; }
-    DetailScreen #franchise-list { height: 1fr; max-height: 100000; margin: 0; }
+    DetailScreen #episode-detail { height: 1; padding: 0 0 0 1; }
+    DetailScreen #franchise-list { height: 1fr; margin: 0; }
     DetailScreen.-wide #detail-body { layout: horizontal; overflow: hidden hidden;
                                       padding: 1 2 0 2; }
     DetailScreen.-wide #detail-left { height: 100%; overflow-y: auto; }
@@ -295,7 +287,7 @@ class DetailScreen(Screen):
         # was also, not coincidentally, the only screen that still looked like
         # the app before the redesign.
         yield TopBar(id="topbar")
-        with VerticalScroll(id="detail-body"):
+        with Page(id="detail-body"):
             with Vertical(id="detail-left"):
                 with Horizontal(id="detail-top"):
                     yield Container(id="detail-cover")
@@ -440,7 +432,11 @@ class DetailScreen(Screen):
         item = event.item
         if isinstance(item, EpisodeItem):
             try:
-                self.query_one("#episode-detail", Static).update(item.detail)
+                # Always one line (see the CSS), so new words in it cannot move
+                # anything. Without `layout=False` Textual lays the whole screen
+                # out again, every episode of it, for each press of an arrow key.
+                self.query_one("#episode-detail", Static).update(
+                    item.detail, layout=False)
             except Exception as e:
                 log.debug("failed to update highlighted episode detail: %s", e)
 
@@ -1097,8 +1093,7 @@ class DetailScreen(Screen):
             self.notify(f"Could not mark entry watched: {e}", severity="error")
             return
         if isinstance(count, int) and count < 1:
-            self.notify(f"Nothing was saved: {name} has no episodes to mark.",
-                        severity="warning")
+            self.notify(f"You have already watched {name}.")
             return
         self.notify(f"Marked {name} as watched · u undoes it")
         try:
@@ -1131,8 +1126,7 @@ class DetailScreen(Screen):
             self.notify(f"Could not mark episode: {e}", severity="error")
             return
         if isinstance(marked, (list, tuple, set)) and not marked:
-            self.notify(f"Nothing was saved: Episode {num:g} couldn't be marked.",
-                        severity="warning")
+            self.notify(f"You have already watched up to Episode {num:g}.")
             return
         self.notify(f"Marked up to Episode {num:g} as watched · u undoes it")
         try:

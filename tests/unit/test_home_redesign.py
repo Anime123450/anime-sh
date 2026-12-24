@@ -127,6 +127,14 @@ def test_a_banner_with_no_subject_keeps_its_middle():
     assert coverart.banner_window(flat, 975) == (1900 - 975) // 2
 
 
+def test_the_hero_names_the_format_in_words():
+    from anime_sh.domain.models import Format
+    from anime_sh.tui.preview import render
+
+    short = render(_anime(format=Format.TV_SHORT), 64, facts_beside=True)
+    assert "TV short" in short and "TV_SHORT" not in short
+
+
 def test_the_hero_prose_leaves_out_what_the_facts_column_says():
     """Beside the facts column, score, studio, year and length are said once."""
     from anime_sh.tui.preview import render
@@ -137,4 +145,4 @@ def test_the_hero_prose_leaves_out_what_the_facts_column_says():
     for fact in ("72%", "Studio KAI", "2026", "12 eps"):
         assert fact in alone, f"premise: {fact} is in the prose when it stands alone"
         assert fact not in beside, f"{fact} is printed beside the column that has it"
-    assert anime.format.value in beside
+    assert anime.format.label in beside

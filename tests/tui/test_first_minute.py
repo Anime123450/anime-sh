@@ -112,6 +112,75 @@ async def test_marking_needs_no_confirmation_because_it_can_be_undone(library):
         assert await library.progress_for(show.id) == []
 
 
+async def test_marking_what_you_have_already_watched_leaves_u_alone(library):
+    """It used to say "marked, u undoes it", and `u` then took back something else."""
+    show = _anime(1, "Frieren", eps=5)
+    await library.mark_watched(show, 3)
+    async with _running(library) as (app, pilot):
+        await app.push_screen(DetailScreen(show))
+        await _settle(app, pilot)
+        await pilot.press("left", "left", "w")
+        await _settle(app, pilot)
+        said = [n.message for n in app._notifications]
+        assert any("already watched up to Episode" in m for m in said), said
+        assert not any("u undoes it" in m for m in said)
+
+
+@pytest.mark.parametrize("key", ["q", "f", "enter", "question_mark"])
+async def test_the_key_that_closes_the_help_does_nothing_else(library, key):
+    async with _running(library) as (app, pilot):
+        home = app.screen
+        await pilot.press("question_mark")
+        await _settle(app, pilot)
+        assert app.screen is not home
+        await pilot.press(key)
+        await _settle(app, pilot)
+        assert app.screen is home
+        assert app.return_code is None, "it quit"
+        assert await library.favorites() == []
+
+
+async def test_ctrl_p_from_the_help_belongs_to_the_page_behind_it(library):
+    await library.mark_watched(_anime(7, "Bocchi the Rock", eps=12), 4)
+    async with _running(library, size=(120, 90)) as (app, pilot):
+        home = app.screen
+        await pilot.press("question_mark", "ctrl+p")
+        await pilot.pause(0.5)
+        await _settle(app, pilot)
+        assert "Reload this page" in _on_screen(app), "the page's own actions"
+        await pilot.press(*"bocchi")
+        await pilot.pause(0.5)
+        await _settle(app, pilot)
+        await pilot.press("enter")
+        await _settle(app, pilot)
+        assert isinstance(app.screen, DetailScreen)
+        await pilot.press("escape")
+        await _settle(app, pilot)
+        assert app.screen is home
+
+
+async def test_a_short_window_can_read_the_help_to_its_end(library):
+    async with _running(library, size=(80, 24)) as (app, pilot):
+        await pilot.press("question_mark")
+        await _settle(app, pilot)
+        assert "↑ ↓ for the rest" in _on_screen(app)
+        assert "have not aired yet" not in _on_screen(app), "test premise: it fits"
+        await pilot.press("end")
+        await _settle(app, pilot)
+        assert "have not aired yet" in _on_screen(app)
+
+
+async def test_the_digits_count_the_shelves_you_can_see(library):
+    async with _running(library) as (app, pilot):
+        shelves = app.screen._shelves()
+        assert 1 < len(shelves) < 5, "test premise: a newcomer has empty shelves"
+        for number, shelf in enumerate(shelves, 1):
+            await pilot.press(str(number))
+            assert app.focused is shelf
+        await pilot.press("5")
+        assert app.focused is shelves[-1], "there is no fifth"
+
+
 async def test_episodes_that_have_aired_are_listed_before_a_source_answers(library):
     """Nine episodes in and with no announced total, it listed one."""
     show = Anime(id=AnimeId(anilist=1), title=Title(romaji="Weekly"), status=Status.RELEASING,

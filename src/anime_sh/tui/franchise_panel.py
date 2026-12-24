@@ -15,6 +15,7 @@ from textual.widgets import ListItem, ListView, Static
 from ..app.franchise import EntryStatus, Franchise, FranchiseEntry
 from ..domain.models import Anime
 from .format import shelf_titles
+from .widgets import CursorList
 
 if TYPE_CHECKING:
     pass
@@ -184,7 +185,7 @@ class FranchisePanel(Vertical):
         title = f"Franchise · {count} entries" if count else "Franchise"
         yield Static(f"[b $primary]◆ {title}[/]  [dim]↵ open · w mark watched elsewhere · tab switch[/dim]",
                      id="franchise-title", markup=True)
-        yield ListView(id="franchise-list")
+        yield CursorList(id="franchise-list")
 
     def set_franchise(self, franchise: Franchise) -> None:
         self.franchise = franchise

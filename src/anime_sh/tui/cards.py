@@ -253,6 +253,9 @@ class Shelf(HorizontalScroll):
     ]
 
     can_focus = True
+    #: `on_click` does it, once it knows what was clicked. Taking the keyboard on
+    #: the way down made every first click look like one on the selected card.
+    FOCUS_ON_CLICK = False
     index: reactive[int] = reactive(0)
     #: Cards per row when the shelf wraps into a grid (search results), or None
     #: for the ordinary single sideways-scrolling row. Set by the screen from
@@ -281,11 +284,17 @@ class Shelf(HorizontalScroll):
             super().__init__()
 
     class Moved(Message):
-        """The cursor landed on a different card."""
+        """The cursor landed on a different card.
 
-        def __init__(self, shelf: "Shelf", card: PosterCard) -> None:
+        ``by_mouse`` when it went to something already in front of you, so there
+        is nothing to scroll to.
+        """
+
+        def __init__(self, shelf: "Shelf", card: PosterCard, *,
+                     by_mouse: bool = False) -> None:
             self.shelf = shelf
             self.card = card
+            self.by_mouse = by_mouse
             super().__init__()
 
     @property
@@ -442,6 +451,23 @@ class Shelf(HorizontalScroll):
         self.scroll_to_widget(cards[value], animate=False, immediate=True)
         self.post_message(self.Moved(self, cards[value]))
 
+    @property
+    def current(self) -> PosterCard | None:
+        """The card under the cursor."""
+        cards = self.cards
+        return cards[min(self.index, len(cards) - 1)] if cards else None
+
+    @property
+    def row(self) -> int:
+        """Which row of a grid the cursor is on. An ordinary shelf has one."""
+        return self.index // self.columns if self.columns else 0
+
+    def point_at(self, i: int) -> None:
+        """Put the cursor on a card the mouse picked out."""
+        with self.prevent(self.Moved):
+            self.index = i
+        self.post_message(self.Moved(self, self.cards[i], by_mouse=True))
+
     def _step(self, delta: int) -> None:
         cards = self.cards
         if not cards:
@@ -502,9 +528,9 @@ class Shelf(HorizontalScroll):
         cards = self.cards
         if card not in cards:
             return
-        self.focus()
         i = cards.index(card)
-        if i == self.index:
+        if self.has_focus and i == self.index:
             self.post_message(self.Chosen(self, card))
-        else:
-            self.index = i
+            return
+        self.point_at(i)
+        self.focus(scroll_visible=False)

@@ -193,6 +193,10 @@ class AnimeShApp(App):
 
     def action_command_palette(self) -> None:
         if not AnimePalette.is_open(self):
+            # From the help sheet, which is what tells you about Ctrl+P, it
+            # belongs to the page behind: that page's actions, and no sheet to
+            # come back to after the show you chose.
+            self._close_help()
             self.push_screen(AnimePalette())
 
     def library_changed(self) -> None:
@@ -213,19 +217,27 @@ class AnimeShApp(App):
     @work(group="library-write")
     @guarded("Couldn't change your favourites")
     async def toggle_favorite(self, anime: Anime) -> None:
-        library, title = self.services.library, anime.title.preferred
-        wanted = not await library.is_favorite(anime.id)
-        await library.set_favorite(anime, wanted)
-        self.notify(f"Added {title} to your favourites" if wanted
+        title = anime.title.preferred
+        added = await self.services.library.toggle_favorite(anime)
+        self.notify(f"Added {title} to your favourites" if added
                     else f"Removed {title} from your favourites · u undoes it")
         self.library_changed()
 
     def action_help(self) -> None:
         from .screens.help import HelpScreen
 
-        # Don't stack multiple help modals.
-        if not isinstance(self.screen, HelpScreen):
+        # Bound with priority, so the sheet never sees the `?` that should close it.
+        if not self._close_help():
             self.push_screen(HelpScreen())
+
+    def _close_help(self) -> bool:
+        """Close the help sheet if it is what you are looking at."""
+        from .screens.help import HelpScreen
+
+        if not isinstance(self.screen, HelpScreen):
+            return False
+        self.screen.dismiss()
+        return True
 
     @property
     def settings_service(self) -> SettingsService:

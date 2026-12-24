@@ -101,12 +101,12 @@ async def test_compact_narrows_the_padding_with_the_cell(layout):
         lv = d.query_one("#episodes", ListView)
         assert lv.has_class("-compact")
         item = next(c for c in lv.children if isinstance(c, EpisodeItem))
-        pad = item.styles.padding
+        pad = item.gutter  # the marker's column as well as the padding
         # glyph + space + the widest number + the on-disk slot.
         content = 3 + len(f"{max(d._numbers, default=1):g}")
         assert d._cell_width() - (pad.left + pad.right) >= content, (
-            f"a {d._cell_width()}-cell column with {pad.left + pad.right} cells of "
-            f"padding cannot show {content} cells of episode"
+            f"a {d._cell_width()}-cell column with {pad.left + pad.right} cells around "
+            f"it cannot show {content} cells of episode"
         )
 
 

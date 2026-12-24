@@ -35,6 +35,8 @@ _AS_WRITTEN = {
     "down": "↓",
     "home": "Home",
     "end": "End",
+    "pageup": "PgUp",
+    "pagedown": "PgDn",
     "enter": "Enter",
     "comma": ",",
 }
