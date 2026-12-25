@@ -4,6 +4,8 @@ All notable changes to anime-sh. Format loosely follows Keep a Changelog.
 
 ## [Unreleased]
 
+## [0.2.95] - 2026-12-25
+
 ### Added
 - **Say the show, no quotes and no flags.** `anime one piece 1100` plays that
   episode; `anime frieren` carries on from where you left off. `e1100`, `s2e5`,
@@ -73,7 +75,6 @@ All notable changes to anime-sh. Format loosely follows Keep a Changelog.
 - While searching, the panel at the top describes the first result rather than
   the last show you looked at. A show with no announced length lists the episodes
   that have aired straight away. Internal warnings stay out of the terminal.
-
 
 ## [0.2.94] - 2026-12-23
 
