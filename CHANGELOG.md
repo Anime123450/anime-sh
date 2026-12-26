@@ -4,6 +4,11 @@ All notable changes to anime-sh. Format loosely follows Keep a Changelog.
 
 ## [Unreleased]
 
+### Fixed
+- **The README no longer sends Arch users to the AUR.** It said to run
+  `yay -S anime-sh`, but no such package has been published there. The one-line
+  installer and `uv` are the ways in on Arch until it is.
+
 ## [0.2.95] - 2026-12-25
 
 ### Added
