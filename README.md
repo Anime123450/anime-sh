@@ -100,7 +100,6 @@ Prefer to drive your own package manager? Each of these is live.
 | 🍺 | **Homebrew** | macOS · Linux | ✅ | ✅ straight away |
 | 🐍 | **uv** | any | ❌ | ✅ via `uv tool update-shell` |
 | 📦 | **pipx** | any | ❌ | ✅ via `pipx ensurepath` |
-| 🐧 | **AUR** | Arch | ✅ | ✅ straight away |
 | 🧱 | **Single `.exe`** | Windows | ❌ | ❌ you pick where it lives |
 
 ### 🥄 Scoop — the quickest route on Windows
@@ -201,12 +200,6 @@ pipx ensurepath
 
 > pipx is itself a Python package, so it cannot be the *first* thing installed on
 > a clean machine. Already have it? Then this is fine.
-
-### 🐧 Arch
-
-```bash
-yay -S anime-sh    # or: paru -S anime-sh
-```
 
 <details>
 <summary><b>Other ways in</b> — one file, no terminal, or from source</summary>
