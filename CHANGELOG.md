@@ -4,7 +4,13 @@ All notable changes to anime-sh. Format loosely follows Keep a Changelog.
 
 ## [Unreleased]
 
+### Changed
+- **The README is rewritten**, shorter, with new pictures of the app as it looks
+  now: the home screen, a recorded demo and the four themes made for it.
+
 ### Fixed
+- **Pictures load on PyPI.** They were relative links, which only GitHub can
+  follow, so the project page showed broken images.
 - **The README no longer sends Arch users to the AUR.** It said to run
   `yay -S anime-sh`, but no such package has been published there. The one-line
   installer and `uv` are the ways in on Arch until it is.
