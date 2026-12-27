@@ -138,7 +138,7 @@ services, holding no domain logic of its own.
   Enter to play, which fans out through `PlaybackService`). Playback failures
   surface as a toast; the TUI never crashes on a dead provider.
 - Keyboard-driven (`/` search, Enter select, Esc back, `q` quit), themed via the
-  config `ui.theme` (Textual built-ins, default tokyo-night).
+  config `ui.theme` (four of our own plus Textual built-ins, default sakura).
 
 Layering stays honest: the TUI receives its services by injection from the
 composition root (the CLI), so it imports only `app` services and `domain`

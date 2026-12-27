@@ -9,6 +9,8 @@ All notable changes to anime-sh. Format loosely follows Keep a Changelog.
   now: the home screen, a recorded demo and the four themes made for it.
 
 ### Fixed
+- **The sample settings file names the right default theme.** It still said
+  `tokyo-night`; the app has started in `sakura` for a while.
 - **Pictures load on PyPI.** They were relative links, which only GitHub can
   follow, so the project page showed broken images.
 - **The README no longer sends Arch users to the AUR.** It said to run
