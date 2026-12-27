@@ -59,11 +59,27 @@ def test_local_links_point_at_files_that_exist():
     assert not missing, f"README links to files that do not exist: {missing}"
 
 
+# Full addresses, because PyPI shows this same file and has no `docs/img` to
+# resolve a relative path against: every picture on the project page was broken.
+_IMAGE_BASE = "https://raw.githubusercontent.com/Anime123450/anime-sh/master/"
+
+
+def _images() -> list[str]:
+    """Every picture the README shows, `<source>` alternatives included."""
+    return re.findall(r'<(?:img|source)[^>]+src(?:set)?="([^"]+)"', README)
+
+
+def _local(url: str) -> pathlib.Path:
+    return ROOT / url.removeprefix(_IMAGE_BASE)
+
+
 def test_screenshots_exist():
     """An image that does not load is the first thing a visitor sees."""
-    images = re.findall(r'<img[^>]+src="([^"]+)"', README)
+    images = _images()
     assert images, "the README has no screenshots at all"
-    missing = [i for i in images if not (ROOT / i).exists()]
+    relative = [i for i in images if not i.startswith(_IMAGE_BASE)]
+    assert not relative, f"these will not load on PyPI: {relative}"
+    missing = [i for i in images if not _local(i).exists()]
     assert not missing, f"README references missing images: {missing}"
 
 
@@ -95,71 +111,50 @@ def test_screenshots_declare_their_own_size():
     here would reintroduce it. Checked against the images the README actually
     references, so deleting them all cannot make this pass vacuously.
     """
-    import re
-
-    images = re.findall(r'<img[^>]+src="([^"]+)"', README)
+    images = _images()
     assert images, "the README has no screenshots at all"
     for name in images:
         if not name.endswith(".svg"):
             continue  # a raster format always carries its own dimensions
-        head = (ROOT / name).read_text(encoding="utf-8")[:400]
+        head = _local(name).read_text(encoding="utf-8")[:400]
         assert "width=" in head and "height=" in head, (
             f"{name} has no intrinsic size; GitHub will render it blurry"
         )
 
 
 def test_the_animated_demo_is_actually_animated():
-    """The demo is a flipbook of real frames, not a still.
+    """The demo is a recording, not a still.
 
-    Worth pinning because the failure is silent: a composed SVG that lost its
-    `<animate>` elements still renders — as one motionless frame — and looks
-    like a screenshot nobody thought to update.
+    Worth pinning because the failure is silent: a WebP saved without its other
+    frames still renders, as one motionless picture, and looks like a screenshot
+    nobody thought to update. Read from the container itself, so this needs no
+    imaging library.
     """
-    import re
-    import xml.etree.ElementTree as ET
-
-    ns = "{http://www.w3.org/2000/svg}"
-    images = re.findall(r'<img[^>]+src="([^"]+)"', README)
-    demos = [n for n in images if n.endswith("demo.svg")]
+    demos = [i for i in _images() if i.endswith("demo.webp")]
     assert demos, "the README no longer shows the demo"
 
-    text = (ROOT / demos[0]).read_text(encoding="utf-8")
-    root = ET.parse(ROOT / demos[0]).getroot()
-    frames = [g for g in root if g.tag == ns + "g"]
-    assert len(frames) >= 2, "a one-frame flipbook is a screenshot"
-
-    # CSS keyframes, not SMIL. The SMIL version passed a structural check like
-    # this one and still rendered as a still: the timeline ran, but the computed
-    # opacity never left the frame it first landed on. Verified in a browser
-    # afterwards, which is the only place that question is actually answered.
-    assert "@keyframes" in text and "animation:" in text
-    assert "infinite" in text, "the loop would play once and stop"
-
-    # One rule per frame, each spelling out its own window. A shared rule
-    # offset by animation-delay was tried and was wrong in a way only a seek
-    # exposed: two frames opaque at one offset, none at another.
-    rules = re.findall(r"@keyframes (anime-sh-f\d+)", text)
-    assert len(rules) == len(frames), "a frame has no window of its own"
-    assert len(set(rules)) == len(rules)
-    # Frame 0 is opaque at the start, so the loop never begins on a blank.
-    assert re.search(r"@keyframes anime-sh-f0\{0\.000%,[^}]*\{opacity:1\}", text)
-
-    # Someone who has asked not to be moved gets a still, not a strobe.
-    assert "prefers-reduced-motion" in text
+    chunks = _webp_chunks(_local(demos[0]).read_bytes())
+    assert sum(name == b"ANMF" for name, _ in chunks) >= 2, "a one-frame demo is a screenshot"
+    loops = [int.from_bytes(body[4:6], "little") for name, body in chunks if name == b"ANIM"]
+    assert loops == [0], "the loop would play and then stop"
 
 
-def test_the_demo_carries_no_script():
-    """GitHub serves README images through a proxy that strips scripted SVG, so
-    a demo that needed one would silently stop moving. SMIL needs none."""
-    import re
-    import xml.etree.ElementTree as ET
+def test_someone_who_asked_for_less_motion_gets_a_still():
+    still = re.search(
+        r'<source media="\(prefers-reduced-motion: reduce\)" srcset="([^"]+)">\s*'
+        r'<img src="[^"]+demo\.webp"', README)
+    assert still, "the demo has no still alternative"
+    assert still.group(1).endswith(".png")
 
-    ns = "{http://www.w3.org/2000/svg}"
-    demos = [n for n in re.findall(r'<img[^>]+src="([^"]+)"', README)
-             if n.endswith("demo.svg")]
-    root = ET.parse(ROOT / demos[0]).getroot()
-    assert not root.findall(".//" + ns + "script")
-    assert "onload" not in (ROOT / demos[0]).read_text(encoding="utf-8")[:2000]
+
+def _webp_chunks(data: bytes) -> list[tuple[bytes, bytes]]:
+    assert data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    chunks, at = [], 12
+    while at + 8 <= len(data):
+        size = int.from_bytes(data[at + 4:at + 8], "little")
+        chunks.append((data[at:at + 4], data[at + 8:at + 8 + size]))
+        at += 8 + size + size % 2
+    return chunks
 
 
 def test_every_table_row_has_the_right_number_of_columns():
