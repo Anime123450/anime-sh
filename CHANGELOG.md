@@ -13,6 +13,8 @@ All notable changes to anime-sh. Format loosely follows Keep a Changelog.
   now: the home screen, a recorded demo and the four themes made for it.
 
 ### Fixed
+- **`anime cache clear` always takes the cover pictures.** With nothing else cached it
+  said the cache was empty and left them on disk.
 - **The sample settings file names the right default theme.** It still said
   `tokyo-night`; the app has started in `sakura` for a while.
 - **Pictures load on PyPI.** They were relative links, which only GitHub can

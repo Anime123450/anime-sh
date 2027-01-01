@@ -68,8 +68,9 @@ ships with anime-sh.
   synced stays on AniList until you delete it there.
 - **Turn off a source** with `anime providers disable <name>`.
 - **Clear the cache** with `anime cache clear`.
-- **Delete everything** by closing the app and deleting the folders listed above.
-  Uninstalling anime-sh may leave them behind.
+- **Delete everything** by closing the app and deleting the folders listed above, the
+  `anime-sh-subs` folder and any `anime-sh-sub-` files in your system's temporary folder,
+  and the videos in your downloads folder. Uninstalling anime-sh may leave them behind.
 
 The developer holds none of your data, so there is nothing to ask for or to delete on
 that side.
