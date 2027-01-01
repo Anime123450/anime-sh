@@ -679,12 +679,12 @@ async def _cache_info(as_json: bool) -> None:
 
 
 async def _cache_clear(yes: bool) -> None:
-    from ..config.paths import clear_covers
+    from ..config.paths import clear_covers, covers_on_disk
 
     c = build_container()
     try:
         total, expired = await c.cache.stats()
-        if not total:
+        if not total and not covers_on_disk()[0]:
             console.print("[dim]Cache is already empty.[/]")
             return
         if not yes:

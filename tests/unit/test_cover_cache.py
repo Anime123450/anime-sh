@@ -113,3 +113,33 @@ def test_no_covers_directory_is_not_an_error(tmp_path, monkeypatch):
     monkeypatch.setattr(paths, "covers_dir", lambda: tmp_path / "nope")
     assert paths.covers_on_disk() == (0, 0)
     assert paths.clear_covers() == 0
+
+
+def test_cache_clear_takes_the_covers_when_the_database_is_empty(tmp_path, monkeypatch):
+    """Covers outlive their database rows, and `cache clear` used to see no rows,
+    say the cache was empty and leave every picture where it was."""
+    import asyncio
+
+    from anime_sh.cli import main
+    from anime_sh.config import paths
+
+    class _Empty:
+        async def stats(self):
+            return 0, 0
+
+        async def clear(self):
+            return 0
+
+    class _Container:
+        cache = _Empty()
+
+        async def aclose(self):
+            pass
+
+    monkeypatch.setattr(main, "build_container", lambda: _Container())
+    monkeypatch.setattr(paths, "covers_dir", lambda: tmp_path)
+    (tmp_path / "a.img").write_bytes(b"x")
+
+    asyncio.run(main._cache_clear(yes=True))
+
+    assert list(tmp_path.iterdir()) == []

@@ -366,6 +366,9 @@ bypasses no DRM. Sources are plugins that read public pages, and they are separa
 core. mpv and ffmpeg are dependencies and are never redistributed here. anime-sh is not
 affiliated with AniList, mpv or any source.
 
+What the app stores on your computer and what it sends, and to whom, is in the
+[privacy policy](https://github.com/Anime123450/anime-sh/blob/master/PRIVACY.md).
+
 Released under the [MIT license](https://github.com/Anime123450/anime-sh/blob/master/LICENSE).
 
 <div align="center">
