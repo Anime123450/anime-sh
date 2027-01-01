@@ -4,6 +4,10 @@ All notable changes to anime-sh. Format loosely follows Keep a Changelog.
 
 ## [Unreleased]
 
+### Added
+- **A privacy policy**, in `PRIVACY.md`: what the app keeps on your computer, what it
+  sends, and how to delete it.
+
 ### Changed
 - **The README is rewritten**, shorter, with new pictures of the app as it looks
   now: the home screen, a recorded demo and the four themes made for it.
